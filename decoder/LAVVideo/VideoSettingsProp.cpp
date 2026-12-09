@@ -159,6 +159,12 @@ HRESULT CLAVVideoSettingsProp::OnApplyChanges()
     BOOL bHWAccelCUVIDDXVA = (BOOL)SendDlgItemMessage(m_Dlg, IDC_HWACCEL_CUVID_DXVA, BM_GETCHECK, 0, 0);
     m_pVideoSettings->SetHWAccelDeintHQ(bHWAccelCUVIDDXVA);
 
+    BOOL bHWAccelGPUConvert = (BOOL)SendDlgItemMessage(m_Dlg, IDC_HWACCEL_GPU_CONVERT, BM_GETCHECK, 0, 0);
+    m_pVideoSettings->SetHWAccelGPUConvert8Bit(bHWAccelGPUConvert);
+
+    BOOL bHWAccelZeroCopy = (BOOL)SendDlgItemMessage(m_Dlg, IDC_HWACCEL_ZERO_COPY, BM_GETCHECK, 0, 0);
+    m_pVideoSettings->SetHWAccelZeroCopyOutput(bHWAccelZeroCopy);
+
     BOOL bHWDeint = (BOOL)SendDlgItemMessage(m_Dlg, IDC_HWDEINT_ENABLE, BM_GETCHECK, 0, 0);
     m_pVideoSettings->SetHWAccelDeintMode(bHWDeint ? HWDeintMode_Hardware : HWDeintMode_Weave);
 
@@ -254,8 +260,12 @@ HRESULT CLAVVideoSettingsProp::OnActivate()
     AddComboBoxEntryWithData(m_Dlg, IDC_HWACCEL, hwAccelDXVA2CB, HWAccel_DXVA2CopyBack);
     AddComboBoxEntryWithData(m_Dlg, IDC_HWACCEL, hwAccelDXVA2N, HWAccel_DXVA2Native);
     AddComboBoxEntryWithData(m_Dlg, IDC_HWACCEL, hwAccelD3D11, HWAccel_D3D11);
-    AddComboBoxEntryWithData(m_Dlg, IDC_HWACCEL, hwAccelCUDA, HWAccel_CUDA);
-    AddComboBoxEntryWithData(m_Dlg, IDC_HWACCEL, hwAccelQuickSync, HWAccel_QuickSync);
+    // CUVID and QuickSync are not offered by this build. They only stay in the list if one of them is what the
+    // settings already use, so that this is visible and can be changed.
+    if (m_pVideoSettings->GetHWAccel() == HWAccel_CUDA)
+        AddComboBoxEntryWithData(m_Dlg, IDC_HWACCEL, hwAccelCUDA, HWAccel_CUDA);
+    if (m_pVideoSettings->GetHWAccel() == HWAccel_QuickSync)
+        AddComboBoxEntryWithData(m_Dlg, IDC_HWACCEL, hwAccelQuickSync, HWAccel_QuickSync);
 
     // Init the fieldorder Combo Box
     SendDlgItemMessage(m_Dlg, IDC_DEINT_FIELDORDER, CB_RESETCONTENT, 0, 0);
@@ -294,6 +304,18 @@ HRESULT CLAVVideoSettingsProp::OnActivate()
     addHint(IDC_HWACCEL_CUVID_DXVA, L"Enable DXVA video processing for CUVID decoding, enables hybrid decoding and can "
                                     L"affect deinterlacing quality.\n\nNote: Using DXVA2-CopyBack is recommended for "
                                     L"hybrid decoding instead of using CUVID in DXVA mode.");
+
+    addHint(IDC_HWACCEL_GPU_CONVERT,
+            L"Convert 10-bit and 12-bit video to 8-bit NV12 on the GPU, before it is copied back to system "
+            L"memory.\nOnly half as much data is copied, which lowers the CPU usage with high resolutions.\n\nThe "
+            L"output is always 8-bit and it is not dithered. Leave this off if the renderer is able to use more "
+            L"than 8 bits.\n\nUsed in copy-back mode only, and only if the GPU supports the conversion.");
+    addHint(IDC_HWACCEL_ZERO_COPY,
+            L"Hand the frames read back from the GPU to the next filter as they are, instead of copying them "
+            L"once more.\nLowers the CPU usage with high resolutions.\n\nNot every player and renderer can deal "
+            L"with this. Turn it off if the video is corrupted, freezes or the player crashes.\n\nUsed in "
+            L"copy-back mode only, for frames which need no conversion on the CPU: 8-bit video, or 10/12-bit "
+            L"video with the conversion on the GPU (DXVA2: only the latter).");
 
     addHint(IDC_HWRES_SD, L"Use Hardware Decoding for Standard-definition content (DVD, SDTV)\n\nThis affects all "
                           L"videos with a resolution less than 1024x576 (DVD resolution)");
@@ -367,6 +389,8 @@ HRESULT CLAVVideoSettingsProp::OnActivate()
         SendDlgItemMessage(m_Dlg, IDC_HWRES_UHD, BM_SETCHECK, !!(m_HWRes & LAVHWResFlag_UHD), 0);
 
         SendDlgItemMessage(m_Dlg, IDC_HWACCEL_CUVID_DXVA, BM_SETCHECK, m_HWAccelCUVIDDXVA, 0);
+        SendDlgItemMessage(m_Dlg, IDC_HWACCEL_GPU_CONVERT, BM_SETCHECK, m_HWAccelGPUConvert, 0);
+        SendDlgItemMessage(m_Dlg, IDC_HWACCEL_ZERO_COPY, BM_SETCHECK, m_HWAccelZeroCopy, 0);
 
         SendDlgItemMessage(m_Dlg, IDC_HWDEINT_ENABLE, BM_SETCHECK, (m_HWDeintAlgo == HWDeintMode_Hardware), 0);
 
@@ -414,7 +438,9 @@ HRESULT CLAVVideoSettingsProp::UpdateHWOptions()
 
     DWORD dwSupport = m_pVideoSettings->CheckHWAccelSupport(hwAccel);
     BOOL bEnabled = (hwAccel != HWAccel_None) && dwSupport;
-    BOOL bHWDeint = bEnabled && (hwAccel == HWAccel_CUDA || hwAccel == HWAccel_QuickSync);
+    // D3D11 deinterlaces in copy-back mode only, in native mode this is up to the renderer
+    BOOL bHWDeint = bEnabled && (hwAccel == HWAccel_CUDA || hwAccel == HWAccel_QuickSync ||
+                                 hwAccel == HWAccel_D3D11 || hwAccel == HWAccel_DXVA2CopyBack);
     BOOL bHWDeintEnabled = bHWDeint && (BOOL)SendDlgItemMessage(m_Dlg, IDC_HWDEINT_ENABLE, BM_GETCHECK, 0, 0);
     BOOL bCUDAOnly = bEnabled && (hwAccel == HWAccel_CUDA);
     BOOL bDVD = bEnabled && (BOOL)SendDlgItemMessage(m_Dlg, IDC_HWACCEL_MPEG2, BM_GETCHECK, 0, 0);
@@ -424,6 +450,13 @@ HRESULT CLAVVideoSettingsProp::UpdateHWOptions()
 
     ShowWindow(GetDlgItem(m_Dlg, IDC_HWACCEL_CUVID_DXVA),
                (hwAccel == HWAccel_CUDA && !IsWindows10OrNewer()) ? SW_SHOW : SW_HIDE);
+    // shares its place with the CUVID option, D3D11 converts in copy-back mode only
+    ShowWindow(GetDlgItem(m_Dlg, IDC_HWACCEL_GPU_CONVERT),
+               (hwAccel == HWAccel_D3D11 || hwAccel == HWAccel_DXVA2CopyBack) ? SW_SHOW : SW_HIDE);
+    EnableWindow(GetDlgItem(m_Dlg, IDC_HWACCEL_GPU_CONVERT), bEnabled);
+    ShowWindow(GetDlgItem(m_Dlg, IDC_HWACCEL_ZERO_COPY),
+               (hwAccel == HWAccel_D3D11 || hwAccel == HWAccel_DXVA2CopyBack) ? SW_SHOW : SW_HIDE);
+    EnableWindow(GetDlgItem(m_Dlg, IDC_HWACCEL_ZERO_COPY), bEnabled);
 
     EnableWindow(GetDlgItem(m_Dlg, IDC_HWACCEL_H264), bEnabled);
     EnableWindow(GetDlgItem(m_Dlg, IDC_HWACCEL_VC1), bEnabled);
@@ -544,6 +577,8 @@ HRESULT CLAVVideoSettingsProp::LoadData()
 
     m_HWRes = m_pVideoSettings->GetHWAccelResolutionFlags();
     m_HWAccelCUVIDDXVA = m_pVideoSettings->GetHWAccelDeintHQ();
+    m_HWAccelGPUConvert = m_pVideoSettings->GetHWAccelGPUConvert8Bit();
+    m_HWAccelZeroCopy = m_pVideoSettings->GetHWAccelZeroCopyOutput();
 
     m_HWDeintAlgo = m_pVideoSettings->GetHWAccelDeintMode();
     m_HWDeintOutMode = m_pVideoSettings->GetHWAccelDeintOutput();
@@ -844,6 +879,22 @@ INT_PTR CLAVVideoSettingsProp::OnReceiveMessage(HWND hwnd, UINT uMsg, WPARAM wPa
         {
             bValue = (BOOL)SendDlgItemMessage(m_Dlg, LOWORD(wParam), BM_GETCHECK, 0, 0);
             if (bValue != m_HWAccelCUVIDDXVA)
+            {
+                SetDirty();
+            }
+        }
+        else if (LOWORD(wParam) == IDC_HWACCEL_GPU_CONVERT && HIWORD(wParam) == BN_CLICKED)
+        {
+            bValue = (BOOL)SendDlgItemMessage(m_Dlg, LOWORD(wParam), BM_GETCHECK, 0, 0);
+            if (bValue != m_HWAccelGPUConvert)
+            {
+                SetDirty();
+            }
+        }
+        else if (LOWORD(wParam) == IDC_HWACCEL_ZERO_COPY && HIWORD(wParam) == BN_CLICKED)
+        {
+            bValue = (BOOL)SendDlgItemMessage(m_Dlg, LOWORD(wParam), BM_GETCHECK, 0, 0);
+            if (bValue != m_HWAccelZeroCopy)
             {
                 SetDirty();
             }
