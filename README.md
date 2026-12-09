@@ -1,6 +1,8 @@
 LAV Filters - PotPlayer fork
 =============================
 
+[한국어 설명은 아래에 있습니다.](#한국어)
+
 This is an unofficial fork of [LAV Filters](https://github.com/Nevcairiel/LAVFilters) 0.83. It changes the
 copy-back modes of LAV Video (D3D11 and DXVA2 copy-back) to use less CPU with high resolution video, and it was
 made for and tested with PotPlayer on one system: a GeForce GTX 1650 with an older quad-thread CPU, playing
@@ -28,6 +30,46 @@ system. All measurements, and what was and was not tested, are in [docs/PERFORMA
 
 Known limitations: only the 64-bit build was built and tested. Only tested on the one NVIDIA GPU. The new
 options only apply to the copy-back modes.
+
+한국어
+-----------------------------
+
+[LAV Filters](https://github.com/Nevcairiel/LAVFilters) 0.83의 비공식 포크입니다. LAV Video의 copy-back 방식(D3D11, DXVA2
+copy-back)이 고해상도 영상에서 CPU를 덜 쓰도록 고쳤습니다. 팟플레이어에서 쓰려고 만들었고, GeForce GTX 1650과 구형
+4스레드 CPU가 달린 PC 한 대에서 3840x2160 60fps 12-bit HEVC 영상으로 검증했습니다. LAV Filters 프로젝트와는 관계가
+없으며, 이 포크의 문제는 원본 프로젝트가 아니라 [이 저장소의 이슈](https://github.com/simminjo/LAVFilters-PotPlayer/issues)에
+올려 주세요.
+
+LAV Filters 0.83과 다른 점:
+
+- **D3D11 copy-back**: 프레임이 표시 대기열에 들어갈 때 GPU에서 내려받기를 미리 시작해서, 프레임을 넘길 때는 이미
+  끝나 있습니다. GPU의 비디오 프로세서를 이용한 하드웨어 디인터레이싱을 지원합니다.
+- **DXVA2 copy-back**: 하드웨어 디인터레이싱을 지원하고, 대기 중인 프레임의 표면을 별도 스레드가 미리 잠급니다.
+  NVIDIA GPU에서 HEVC 4:2:0 12-bit를 하드웨어로 디코딩합니다(`patches/ffmpeg`의 FFmpeg 패치 필요).
+- **"10/12-bit to 8-bit on the GPU"** (옵션, 기본 꺼짐): 디코더에서 8-bit 영상을 받아 가는 플레이어를 위해, 프레임을
+  내려받기 전에 GPU에서 8-bit로 변환합니다. 복사할 데이터가 절반으로 줄어듭니다. D3D11에서는 픽셀 셰이더가 변환하며,
+  결과는 소프트웨어 변환과 같고 블루 노이즈 디더링을 씁니다("Dithering Mode" 설정을 따릅니다). 렌더러가 8-bit보다 높은
+  비트 심도를 쓸 수 있다면 꺼 두세요.
+- **"Zero-copy output"** (옵션, 기본 꺼짐): GPU에서 내려받은 프레임을 다음 필터의 버퍼로 복사하지 않고 그대로
+  넘깁니다. 모든 플레이어가 이 방식을 처리할 수 있는 것은 아닙니다. 화면이 깨지거나 멈추거나 플레이어가 종료되면
+  끄세요.
+- AVX2가 없는 CPU에서 복사 루프에 소프트웨어 프리페치를 씁니다.
+- 하드웨어 디코더 목록에서 CUVID와 QuickSync를 뺐습니다.
+
+테스트 PC에서 팟플레이어의 CPU 사용률은 테스트 영상 재생 기준 20.6%에서 약 14%로 내려갔습니다.
+
+| 구성 (3840x2160 60fps 12-bit HEVC, D3D11 copy-back) | 팟플레이어 CPU 사용률 |
+|---|---|
+| 새 옵션을 모두 끈 상태 | 20.6% |
+| GPU 8-bit 변환 + 복사 프리페치 | 17.2 ~ 18.9% |
+| 위에 더해 Zero-copy output | 14.6 ~ 15.2% |
+| 같은 구성, 픽셀 셰이더 변환 | 12.3 ~ 16.2% (평균 13.8%) |
+
+공식 0.83 빌드와 비교하면 같은 영상의 D3D11 copy-back 최대 처리 속도가 51.3fps에서 80.8fps로, 프레임당 CPU 시간이
+19.5ms에서 12.6ms로 바뀌었습니다(새 옵션을 쓰지 않은 상태). 전체 측정 기록과 검증한 범위, 검증하지 못한 범위는
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md)(영문)에 있습니다.
+
+알려진 한계: 한 종류의 NVIDIA GPU에서만 검증했습니다. 새 옵션은 copy-back 방식에만 적용됩니다.
 
 The original readme follows.
 
