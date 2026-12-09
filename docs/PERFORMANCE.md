@@ -210,10 +210,15 @@ On this GPU the video processor does not deinterlace 10-bit surfaces. Such strea
 - Samples kept by the sink across seeks and released after the graph was torn down: passed with 3 and 8
   samples kept, D3D11 and DXVA2 copy-back. 480 seeks in a row without a failure.
 - With the new options off, the output of every build was compared with the one before it.
+- The 32-bit build against the 64-bit build, frame hashes: equal with hardware decoding in every combination
+  tried (4K60 12-bit with D3D11 and DXVA2 copy-back, 8-bit and 16-bit output, GPU conversion and zero-copy
+  output; 1080i with hardware deinterlacing). 40 seeks with samples kept by the sink passed in each of these.
+  With software decoding of MPEG-2, 2 - 3 of 3.1 million samples of a frame differed by one step between the
+  32-bit and the 64-bit build of FFmpeg.
 
 ## What was not tested
 
 - GPUs of other vendors, and other NVIDIA generations.
-- The 32-bit build.
+- The 32-bit build in a player: it was only run in the bench.
 - Players other than PotPlayer, apart from EVR in the bench.
 - CPUs with AVX2.
