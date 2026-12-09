@@ -174,5 +174,8 @@ https://gitea.1f0.de/LAV/libbluray
 
 Feedback
 -----------------------------
-GitHub Project: https://github.com/Nevcairiel/LAVFilters
-Doom9: https://forum.doom9.org/showthread.php?t=156191
+This is a fork. Please report problems with it here, and not to the LAV Filters project:
+https://github.com/simminjo/LAVFilters-PotPlayer/issues
+
+The original project, which this fork is not part of:
+https://github.com/Nevcairiel/LAVFilters
