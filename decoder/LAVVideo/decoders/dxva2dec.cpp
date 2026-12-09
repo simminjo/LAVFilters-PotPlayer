@@ -27,6 +27,10 @@
 #include "Media.h"
 
 #include <Shlwapi.h>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 
 #include <dxva2api.h>
 #include <evr.h>
@@ -129,11 +133,25 @@ static D3DFORMAT get_dxva_surface_format(AVCodecContext *ctx)
 {
     if (ctx->sw_pix_fmt == AV_PIX_FMT_YUV420P || ctx->sw_pix_fmt == AV_PIX_FMT_YUVJ420P || ctx->sw_pix_fmt == AV_PIX_FMT_NV12)
         return (D3DFORMAT)FOURCC_NV12;
-    else if (ctx->sw_pix_fmt == AV_PIX_FMT_YUV420P10 || ctx->sw_pix_fmt == AV_PIX_FMT_P010)
+    // 12-bit uses P010 as well: DXVA2 drivers (NVIDIA) only offer P010 render targets for HEVC Main12, and the
+    // 16-bit MSB-aligned layout still carries all 12 bits. Asking for P016 here would let a DXVA2 Native
+    // connection be negotiated as P016 before the decoder service is known, which then mismatches the P010
+    // surfaces and forces a fallback to software decoding.
+    else if (ctx->sw_pix_fmt == AV_PIX_FMT_YUV420P10 || ctx->sw_pix_fmt == AV_PIX_FMT_P010 ||
+             ctx->sw_pix_fmt == AV_PIX_FMT_YUV420P12 || ctx->sw_pix_fmt == AV_PIX_FMT_P012)
         return (D3DFORMAT)FOURCC_P010;
 
     ASSERT(ctx->sw_pix_fmt == AV_PIX_FMT_NONE);
     return (D3DFORMAT)FOURCC_NV12;
+}
+
+// HEVC RExt sub-profile (eg. Main12), used to select the matching DXVA mode
+static int get_dxva_codec_level(AVCodecContext *ctx)
+{
+    int64_t value = 0;
+    if (ctx->codec_id == AV_CODEC_ID_HEVC && av_opt_get_int(ctx->priv_data, "rext_profile", 0, &value) >= 0)
+        return (int)value;
+    return 0;
 }
 
 
@@ -164,6 +182,10 @@ STDMETHODIMP CDecDXVA2::DestroyDecoder(bool bFull, bool bNoAVCodec)
     {
         ReleaseFrame(&m_FrameQueue[i]);
     }
+
+    StopReadAhead();
+    DestroyDeinterlacer();
+    DestroyConverter();
 
     m_pCallback->ReleaseAllDXVAResources();
     for (int i = 0; i < m_NumSurfaces; i++)
@@ -434,7 +456,8 @@ done:
     return hr;
 }
 
-HRESULT CDecDXVA2::FindVideoServiceConversion(AVCodecID codec, int profile, D3DFORMAT suggestedOutput, GUID *input, D3DFORMAT *output)
+HRESULT CDecDXVA2::FindVideoServiceConversion(AVCodecID codec, int profile, int level, D3DFORMAT suggestedOutput,
+                                              GUID *input, D3DFORMAT *output)
 {
     HRESULT hr = S_OK;
 
@@ -468,7 +491,12 @@ HRESULT CDecDXVA2::FindVideoServiceConversion(AVCodecID codec, int profile, D3DF
     for (unsigned i = 0; dxva_modes[i].name; i++)
     {
         const dxva_mode_t *mode = &dxva_modes[i];
-        if (!check_dxva_mode_compatibility(mode, codec, profile, 0, (suggestedOutput == FOURCC_NV12)))
+        if (!check_dxva_mode_compatibility(mode, codec, profile, level, (suggestedOutput == FOURCC_NV12)))
+            continue;
+
+        // DXVA2 cannot pass the HEVC RExt picture parameters. NVIDIA decodes 4:2:0 12-bit with the regular
+        // ones (FF_DXVA2_WORKAROUND_NVIDIA_HEVC_420P12), other vendors would produce garbage.
+        if (codec == AV_CODEC_ID_HEVC && profile == AV_PROFILE_HEVC_REXT && m_dwVendorId != VEND_ID_NVIDIA)
             continue;
 
         BOOL supported = FALSE;
@@ -496,7 +524,15 @@ HRESULT CDecDXVA2::FindVideoServiceConversion(AVCodecID codec, int profile, D3DF
         {
             const D3DFORMAT f = out_list[j];
             DbgLog((LOG_TRACE, 10, L"  -> %d is supported (%4.4S)", f, (const char *)&f));
-            if (suggestedOutput == f || (suggestedOutput == FOURCC_P010 && f == FOURCC_P016))
+            if (suggestedOutput == f)
+            {
+                matchingFormat = TRUE;
+                format = f;
+            }
+            // high bitdepth formats share the same memory layout, some decoders only offer one of them
+            // (eg. NVIDIA only offers P010 for HEVC Main12)
+            else if (!matchingFormat && ((suggestedOutput == FOURCC_P010 && f == FOURCC_P016) ||
+                                         (suggestedOutput == FOURCC_P016 && f == FOURCC_P010)))
             {
                 matchingFormat = TRUE;
                 format = f;
@@ -802,7 +838,7 @@ HRESULT CDecDXVA2::SetD3DDeviceManager(IDirect3DDeviceManager9 *pDevManager)
 
         GUID input = GUID_NULL;
         D3DFORMAT output;
-        hr = FindVideoServiceConversion(m_pAVCtx->codec_id, m_pAVCtx->profile, get_dxva_surface_format(m_pAVCtx), &input, &output);
+        hr = FindVideoServiceConversion(m_pAVCtx->codec_id, m_pAVCtx->profile, get_dxva_codec_level(m_pAVCtx), get_dxva_surface_format(m_pAVCtx), &input, &output);
         if (FAILED(hr))
         {
             DbgLog((LOG_TRACE, 10, L"-> No decoder device available that can decode codec '%S' to a matching output",
@@ -995,7 +1031,7 @@ STDMETHODIMP CDecDXVA2::InitDecoder(AVCodecID codec, const CMediaType *pmt, cons
     D3DFORMAT output = D3DFMT_UNKNOWN;
     if (m_pDXVADecoderService)
     {
-        hr = FindVideoServiceConversion(codec, m_pAVCtx->profile, get_dxva_surface_format(m_pAVCtx), &input, &output);
+        hr = FindVideoServiceConversion(codec, m_pAVCtx->profile, get_dxva_codec_level(m_pAVCtx), get_dxva_surface_format(m_pAVCtx), &input, &output);
         if (FAILED(hr))
         {
             DbgLog((LOG_TRACE, 10, L"-> No decoder device available that can decode codec '%S' to a matching output",
@@ -1047,6 +1083,10 @@ STDMETHODIMP_(long) CDecDXVA2::GetBufferCount(long *pMaxBuffers)
     if (!m_bNative)
     {
         buffers += m_DisplayDelay;
+
+        // the deinterlacer keeps its reference frames
+        if (IsHWDeintEnabled())
+            buffers += DXVA2_DEINT_PAST_FRAMES;
     }
     if (m_pCallback->GetDecodeFlags() & LAV_VIDEO_DEC_FLAG_DVD)
     {
@@ -1128,10 +1168,12 @@ HRESULT CDecDXVA2::CreateDXVA2Decoder(int nSurfaces, IDirect3DSurface9 **ppSurfa
         return E_FAIL;
 
     DestroyDecoder(false, true);
+    m_bDeintFailed = FALSE;
+    m_bConvertFailed = FALSE;
 
     GUID input = GUID_NULL;
     D3DFORMAT output;
-    FindVideoServiceConversion(m_pAVCtx->codec_id, m_pAVCtx->profile, get_dxva_surface_format(m_pAVCtx),&input, &output);
+    FindVideoServiceConversion(m_pAVCtx->codec_id, m_pAVCtx->profile, get_dxva_codec_level(m_pAVCtx), get_dxva_surface_format(m_pAVCtx), &input, &output);
 
     if (!nSurfaces)
     {
@@ -1236,6 +1278,8 @@ HRESULT CDecDXVA2::FillHWContext(dxva_context *ctx)
         ctx->workaround = FF_DXVA2_WORKAROUND_INTEL_CLEARVIDEO;
     else if (m_dwVendorId == VEND_ID_ATI && IsAMDUVD(m_dwDeviceId))
         ctx->workaround = FF_DXVA2_WORKAROUND_SCALING_LIST_ZIGZAG;
+    else if (m_dwVendorId == VEND_ID_NVIDIA)
+        ctx->workaround = FF_DXVA2_WORKAROUND_NVIDIA_HEVC_420P12;
     else
         ctx->workaround = 0;
 
@@ -1323,7 +1367,7 @@ HRESULT CDecDXVA2::ReInitDXVA2Decoder(AVCodecContext *c)
             {
                 GUID input;
                 D3DFORMAT output;
-                FindVideoServiceConversion(c->codec_id, c->profile, get_dxva_surface_format(m_pAVCtx), &input, &output);
+                FindVideoServiceConversion(c->codec_id, c->profile, get_dxva_codec_level(c), get_dxva_surface_format(m_pAVCtx), &input, &output);
 
                 if (output == m_eSurfaceFormat)
                 {
@@ -1339,7 +1383,7 @@ HRESULT CDecDXVA2::ReInitDXVA2Decoder(AVCodecContext *c)
             m_DecoderPixelFormat = c->sw_pix_fmt;
 
             GUID input;
-            FindVideoServiceConversion(c->codec_id, c->profile, get_dxva_surface_format(m_pAVCtx), &input, &m_eSurfaceFormat);
+            FindVideoServiceConversion(c->codec_id, c->profile, get_dxva_codec_level(c), get_dxva_surface_format(m_pAVCtx), &input, &m_eSurfaceFormat);
 
             // Re-Commit the allocator (creates surfaces and new decoder)
             hr = m_pDXVA2Allocator->Decommit();
@@ -1379,7 +1423,8 @@ int CDecDXVA2::get_dxva2_buffer(struct AVCodecContext *c, AVFrame *pic, int flag
     HRESULT hr = S_OK;
 
     if (pic->format != AV_PIX_FMT_DXVA2_VLD || (c->codec_id == AV_CODEC_ID_H264 && !H264_CHECK_PROFILE(c->profile)) ||
-        (c->codec_id == AV_CODEC_ID_HEVC && !HEVC_CHECK_PROFILE(c->profile)) ||
+        (c->codec_id == AV_CODEC_ID_HEVC && !HEVC_CHECK_PROFILE(c->profile) &&
+         !(c->profile == AV_PROFILE_HEVC_REXT && c->sw_pix_fmt == AV_PIX_FMT_YUV420P12)) ||
         (c->codec_id == AV_CODEC_ID_VP9 && !VP9_CHECK_PROFILE(c->profile)))
     {
         DbgLog((LOG_ERROR, 10, L"DXVA2 buffer request, but not dxva2 pixfmt or unsupported profile"));
@@ -1526,6 +1571,9 @@ STDMETHODIMP CDecDXVA2::Flush()
     CDecAvcodec::Flush();
     FlushDisplayQueue(FALSE);
 
+    // the frames before a discontinuity are no reference for the ones after it
+    ReleaseDeintHistory();
+
 #ifdef DEBUG
     int used = 0;
     for (int i = 0; i < m_NumSurfaces; i++)
@@ -1603,22 +1651,249 @@ HRESULT CDecDXVA2::HandleDXVA2Frame(LAVFrame *pFrame)
         Deliver(pFrame);
         return S_OK;
     }
-    if (m_bNative || m_DisplayDelay == 0)
+    if (m_bNative)
     {
         DeliverDXVA2Frame(pFrame);
+        return S_OK;
     }
+
+    // Hardware deinterlacing turns an interlaced frame into one or two progressive frames.
+    // If it is not possible, the frame is passed on unchanged.
+    LAVFrame *pSecondField = nullptr;
+    if (pFrame->interlaced && IsHWDeintEnabled())
+        DeinterlaceFrame(pFrame, &pSecondField);
     else
+        ReleaseDeintHistory();
+
+    // the surfaces are converted last, right before they are read back
+    if (IsHWConvertEnabled())
+        ConvertFrame(pFrame);
+    if (pSecondField && IsHWConvertEnabled())
+        ConvertFrame(pSecondField);
+
+    QueueDXVA2Frame(pFrame);
+    if (pSecondField)
+        QueueDXVA2Frame(pSecondField);
+
+    return S_OK;
+}
+
+/*
+ * Read-ahead of the queued frames in the copy-back path.
+ *
+ * Locking a surface makes the driver download it from the GPU, and the call does not return before that
+ * is done. The frames wait in the display queue before they are delivered, so a worker thread locks the
+ * surface of a frame as soon as it is queued. When the frame is delivered, its data is usually there
+ * already and only has to be copied.
+ *
+ * The frame carries the state of its lock in place of its private data, which is put back before the
+ * frame is destroyed. The frames can outlive the decoder, which is why they share the locker with it.
+ */
+struct DXVA2ReadAhead;
+
+class CDXVA2SurfaceLocker
+{
+  public:
+    CDXVA2SurfaceLocker() { m_Thread = std::thread(&CDXVA2SurfaceLocker::Run, this); }
+
+    // stops the worker, surfaces which are not locked yet are left alone
+    void Stop();
+
+    void Queue(DXVA2ReadAhead *pJob);
+    // waits until the worker is done with the job, or takes it away from the worker
+    void Finish(DXVA2ReadAhead *pJob);
+
+  private:
+    void Run();
+
+    std::mutex m_Lock;
+    std::condition_variable m_Cond;
+    std::deque<DXVA2ReadAhead *> m_Jobs;
+    DXVA2ReadAhead *m_pActive = nullptr;
+    std::thread m_Thread;
+    bool m_bStop = false;
+};
+
+struct DXVA2ReadAhead
+{
+    std::shared_ptr<CDXVA2SurfaceLocker> pLocker;
+    IDirect3DSurface9 *pSurface = nullptr; // kept alive by the private data of the frame
+    bool bLocked = false;
+    D3DLOCKED_RECT LockedRect{};
+
+    // what the frame had before
+    void *priv_data = nullptr;
+    void (*destruct)(struct LAVFrame *) = nullptr;
+};
+
+void CDXVA2SurfaceLocker::Run()
+{
+    std::unique_lock<std::mutex> lock(m_Lock);
+    for (;;)
     {
-        LAVFrame *pQueuedFrame = m_FrameQueue[m_FrameQueuePosition];
-        m_FrameQueue[m_FrameQueuePosition] = pFrame;
+        m_Cond.wait(lock, [this] { return m_bStop || !m_Jobs.empty(); });
+        if (m_bStop)
+            break;
 
-        m_FrameQueuePosition = (m_FrameQueuePosition + 1) % m_DisplayDelay;
+        DXVA2ReadAhead *pJob = m_Jobs.front();
+        m_Jobs.pop_front();
+        m_pActive = pJob;
 
-        if (pQueuedFrame)
+        // the download happens in here
+        lock.unlock();
+        D3DLOCKED_RECT LockedRect{};
+        const HRESULT hr = pJob->pSurface->LockRect(&LockedRect, nullptr, D3DLOCK_READONLY);
+        lock.lock();
+
+        pJob->bLocked = SUCCEEDED(hr);
+        pJob->LockedRect = LockedRect;
+        m_pActive = nullptr;
+        m_Cond.notify_all();
+    }
+}
+
+void CDXVA2SurfaceLocker::Stop()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_Lock);
+        m_bStop = true;
+        m_Jobs.clear();
+    }
+    m_Cond.notify_all();
+    if (m_Thread.joinable())
+        m_Thread.join();
+}
+
+void CDXVA2SurfaceLocker::Queue(DXVA2ReadAhead *pJob)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_Lock);
+        if (m_bStop)
+            return;
+        m_Jobs.push_back(pJob);
+    }
+    m_Cond.notify_all();
+}
+
+void CDXVA2SurfaceLocker::Finish(DXVA2ReadAhead *pJob)
+{
+    std::unique_lock<std::mutex> lock(m_Lock);
+    for (auto it = m_Jobs.begin(); it != m_Jobs.end(); ++it)
+    {
+        if (*it == pJob)
         {
-            DeliverDXVA2Frame(pQueuedFrame);
+            m_Jobs.erase(it);
+            return;
         }
     }
+    m_Cond.wait(lock, [this, pJob] { return m_pActive != pJob; });
+}
+
+static void dxva2_readahead_frame_free(LAVFrame *pFrame)
+{
+    DXVA2ReadAhead *pJob = (DXVA2ReadAhead *)pFrame->priv_data;
+
+    pJob->pLocker->Finish(pJob);
+    if (pJob->bLocked)
+        pJob->pSurface->UnlockRect();
+
+    // release what the frame had before
+    pFrame->priv_data = pJob->priv_data;
+    pFrame->destruct = pJob->destruct;
+    delete pJob;
+
+    if (pFrame->destruct)
+        pFrame->destruct(pFrame);
+}
+
+static bool dxva2_readahead_lock(LAVFrame *pFrame, LAVDirectBuffer *pBuffer)
+{
+    ASSERT(pFrame && pBuffer);
+    DXVA2ReadAhead *pJob = (DXVA2ReadAhead *)pFrame->priv_data;
+
+    pJob->pLocker->Finish(pJob);
+    if (!pJob->bLocked)
+    {
+        // not read ahead, or unlocked before
+        HRESULT hr = pJob->pSurface->LockRect(&pJob->LockedRect, nullptr, D3DLOCK_READONLY);
+        if (FAILED(hr))
+        {
+            DbgLog((LOG_TRACE, 10, L"pSurface->LockRect failed (hr: %X)", hr));
+            return false;
+        }
+        pJob->bLocked = true;
+    }
+
+    D3DSURFACE_DESC surfaceDesc;
+    pJob->pSurface->GetDesc(&surfaceDesc);
+
+    memset(pBuffer, 0, sizeof(*pBuffer));
+
+    pBuffer->Width = surfaceDesc.Width;
+    pBuffer->Height = surfaceDesc.Height;
+
+    pBuffer->data[0] = (BYTE *)pJob->LockedRect.pBits;
+    pBuffer->data[1] = pBuffer->data[0] + surfaceDesc.Height * pJob->LockedRect.Pitch;
+
+    pBuffer->stride[0] = pJob->LockedRect.Pitch;
+    pBuffer->stride[1] = pJob->LockedRect.Pitch;
+    return true;
+}
+
+static void dxva2_readahead_unlock(LAVFrame *pFrame)
+{
+    ASSERT(pFrame);
+    DXVA2ReadAhead *pJob = (DXVA2ReadAhead *)pFrame->priv_data;
+
+    if (pJob->bLocked)
+    {
+        pJob->pSurface->UnlockRect();
+        pJob->bLocked = false;
+    }
+}
+
+void CDecDXVA2::StartReadAhead(LAVFrame *pFrame)
+{
+    if (!m_pSurfaceLocker)
+        m_pSurfaceLocker = std::make_shared<CDXVA2SurfaceLocker>();
+
+    DXVA2ReadAhead *pJob = new DXVA2ReadAhead();
+    pJob->pLocker = m_pSurfaceLocker;
+    pJob->pSurface = (IDirect3DSurface9 *)pFrame->data[3];
+    pJob->priv_data = pFrame->priv_data;
+    pJob->destruct = pFrame->destruct;
+
+    pFrame->priv_data = pJob;
+    pFrame->destruct = dxva2_readahead_frame_free;
+
+    m_pSurfaceLocker->Queue(pJob);
+}
+
+void CDecDXVA2::StopReadAhead()
+{
+    if (m_pSurfaceLocker)
+    {
+        m_pSurfaceLocker->Stop();
+        m_pSurfaceLocker.reset();
+    }
+}
+
+HRESULT CDecDXVA2::QueueDXVA2Frame(LAVFrame *pFrame)
+{
+    if (m_DisplayDelay == 0)
+        return DeliverDXVA2Frame(pFrame);
+
+    // the surface is read while the frame waits in the queue
+    if (m_bDirect && !m_bNative)
+        StartReadAhead(pFrame);
+
+    LAVFrame *pQueuedFrame = m_FrameQueue[m_FrameQueuePosition];
+    m_FrameQueue[m_FrameQueuePosition] = pFrame;
+
+    m_FrameQueuePosition = (m_FrameQueuePosition + 1) % m_DisplayDelay;
+
+    if (pQueuedFrame)
+        DeliverDXVA2Frame(pQueuedFrame);
 
     return S_OK;
 }
@@ -1655,9 +1930,731 @@ HRESULT CDecDXVA2::DeliverDXVA2Frame(LAVFrame *pFrame)
     return S_OK;
 }
 
+/*
+ * Hardware deinterlacing for the copy-back path.
+ *
+ * Interlaced frames are run through the DXVA2 video processor before they are read back. The processor
+ * renders into a surface of the same format as the decoder surfaces, which then takes the place of the
+ * decoder surface in the frame. These surfaces are handed out through an AVBufferPool: a surface returns
+ * to the pool when the frame using it is freed, and the pool and its surfaces are destroyed once the
+ * decoder has released the pool and the last frame is gone.
+ *
+ * In native mode the frames never leave the GPU, and deinterlacing is up to the renderer.
+ */
+struct DXVA2DeintPoolCtx
+{
+    IDirectXVideoProcessorService *pService;
+    UINT width;
+    UINT height;
+    D3DFORMAT format;
+    int nMaxSurfaces;
+    int nSurfaces; // only accessed from the pool allocator, which runs under the pool lock
+
+    // The decoder frees the libraries when it is destroyed, but the surfaces can be around for longer than
+    // that: with zero-copy output they are up to the filters downstream. The pool is the last to go, and it
+    // keeps the libraries loaded until then.
+    HMODULE hD3D9Lib = LoadLibrary(L"d3d9.dll");
+    HMODULE hDXVA2Lib = LoadLibrary(L"dxva2.dll");
+};
+
+static void dxva2_deint_surface_free(void *opaque, uint8_t *data)
+{
+    ((IDirect3DSurface9 *)data)->Release();
+}
+
+static AVBufferRef *dxva2_deint_surface_alloc(void *opaque, size_t size)
+{
+    DXVA2DeintPoolCtx *ctx = (DXVA2DeintPoolCtx *)opaque;
+
+    // bound the memory used; when exhausted, the frame is delivered as it is
+    if (ctx->nSurfaces >= ctx->nMaxSurfaces)
+        return nullptr;
+
+    IDirect3DSurface9 *pSurface = nullptr;
+    HRESULT hr = ctx->pService->CreateSurface(ctx->width, ctx->height, 0, ctx->format, D3DPOOL_DEFAULT, 0,
+                                              DXVA2_VideoProcessorRenderTarget, &pSurface, nullptr);
+    if (FAILED(hr))
+    {
+        DbgLog((LOG_ERROR, 10, L"-> Creation of a deinterlacer surface failed with hr: %X", hr));
+        return nullptr;
+    }
+
+    AVBufferRef *pBuffer = av_buffer_create((uint8_t *)pSurface, size, dxva2_deint_surface_free, nullptr, 0);
+    if (pBuffer == nullptr)
+    {
+        pSurface->Release();
+        return nullptr;
+    }
+
+    ctx->nSurfaces++;
+    return pBuffer;
+}
+
+static void dxva2_deint_pool_free(void *opaque)
+{
+    DXVA2DeintPoolCtx *ctx = (DXVA2DeintPoolCtx *)opaque;
+    SafeRelease(&ctx->pService);
+
+    // nothing of the device is used past this point
+    if (ctx->hDXVA2Lib)
+        FreeLibrary(ctx->hDXVA2Lib);
+    if (ctx->hD3D9Lib)
+        FreeLibrary(ctx->hD3D9Lib);
+    delete ctx;
+}
+
+static void dxva2_deint_frame_free(LAVFrame *pFrame)
+{
+    // returns the surface to its pool
+    av_buffer_unref((AVBufferRef **)&pFrame->priv_data);
+}
+
+BOOL CDecDXVA2::IsHWDeintEnabled()
+{
+    return !m_bNative && !m_bDeintFailed && m_pSettings->GetHWAccelDeintMode() != HWDeintMode_Weave;
+}
+
+STDMETHODIMP_(BOOL) CDecDXVA2::IsInterlaced(BOOL bAllowGuess)
+{
+    // all frames are delivered progressive
+    if (IsHWDeintEnabled())
+        return FALSE;
+
+    return __super::IsInterlaced(bAllowGuess);
+}
+
+void CDecDXVA2::ReleaseDeintHistory()
+{
+    for (int i = 0; i < DXVA2_DEINT_PAST_FRAMES; i++)
+        av_frame_free(&m_pDeintPastFrames[i]);
+}
+
+void CDecDXVA2::DestroyDeinterlacer()
+{
+    ReleaseDeintHistory();
+
+    // surfaces still used by frames stay valid, the pool is freed when the last one is returned
+    av_buffer_pool_uninit(&m_pDeintSurfacePool);
+    SafeRelease(&m_pDeintProcessor[0]);
+    SafeRelease(&m_pDeintProcessor[1]);
+    SafeRelease(&m_pDeintService);
+}
+
+HRESULT CDecDXVA2::CreateDeinterlacer(const D3DSURFACE_DESC &surfaceDesc, BOOL bDoubleRate,
+                                      REFERENCE_TIME rtFrameDuration)
+{
+    HRESULT hr = S_OK;
+    GUID *pDeviceGuids = nullptr;
+    UINT nDeviceGuids = 0;
+    GUID deviceGuid = GUID_NULL;
+    DXVA2_VideoProcessorCaps deviceCaps{};
+
+    DestroyDeinterlacer();
+
+    DbgLog((LOG_TRACE, 10, L"CDecDXVA2::CreateDeinterlacer(): %ux%u, format %4.4S, frame per field: %d",
+            surfaceDesc.Width, surfaceDesc.Height, (const char *)&surfaceDesc.Format, bDoubleRate));
+
+    if (m_pD3DDevMngr == nullptr || m_hDevice == INVALID_HANDLE_VALUE)
+        return E_UNEXPECTED;
+
+    hr = m_pD3DDevMngr->GetVideoService(m_hDevice, IID_IDirectXVideoProcessorService, (void **)&m_pDeintService);
+    if (FAILED(hr))
+    {
+        DbgLog((LOG_ERROR, 10, L"-> Acquiring the video processor service failed with hr: %X", hr));
+        goto fail;
+    }
+
+    if (rtFrameDuration <= 0)
+        rtFrameDuration = 400000;
+
+    ZeroMemory(&m_DeintVideoDesc, sizeof(m_DeintVideoDesc));
+    m_DeintVideoDesc.SampleWidth = surfaceDesc.Width;
+    m_DeintVideoDesc.SampleHeight = surfaceDesc.Height;
+    m_DeintVideoDesc.SampleFormat.SampleFormat = DXVA2_SampleFieldInterleavedEvenFirst;
+    m_DeintVideoDesc.Format = surfaceDesc.Format;
+    m_DeintVideoDesc.InputSampleFreq.Numerator = 10000000;
+    m_DeintVideoDesc.InputSampleFreq.Denominator = (UINT)rtFrameDuration;
+    m_DeintVideoDesc.OutputFrameFreq.Numerator = bDoubleRate ? 20000000 : 10000000;
+    m_DeintVideoDesc.OutputFrameFreq.Denominator = (UINT)rtFrameDuration;
+
+    hr = m_pDeintService->GetVideoProcessorDeviceGuids(&m_DeintVideoDesc, &nDeviceGuids, &pDeviceGuids);
+    if (FAILED(hr))
+    {
+        DbgLog((LOG_ERROR, 10, L"-> Querying the video processor devices failed with hr: %X", hr));
+        goto fail;
+    }
+
+    // The devices are listed in order of quality. Use the first one which deinterlaces and can render into
+    // the format of the decoder surfaces, the frames are not converted.
+    for (UINT i = 0; i < nDeviceGuids && deviceGuid == GUID_NULL; i++)
+    {
+        if (pDeviceGuids[i] == DXVA2_VideoProcProgressiveDevice || pDeviceGuids[i] == DXVA2_VideoProcSoftwareDevice)
+            continue;
+
+        D3DFORMAT *pFormats = nullptr;
+        UINT nFormats = 0;
+        if (FAILED(m_pDeintService->GetVideoProcessorRenderTargets(pDeviceGuids[i], &m_DeintVideoDesc, &nFormats,
+                                                                   &pFormats)))
+            continue;
+
+        BOOL bFormatSupported = FALSE;
+        for (UINT j = 0; j < nFormats; j++)
+            bFormatSupported = bFormatSupported || (pFormats[j] == surfaceDesc.Format);
+        CoTaskMemFree(pFormats);
+
+        DXVA2_VideoProcessorCaps caps{};
+        if (!bFormatSupported || FAILED(m_pDeintService->GetVideoProcessorCaps(pDeviceGuids[i], &m_DeintVideoDesc,
+                                                                               surfaceDesc.Format, &caps)))
+            continue;
+
+        DbgLog((LOG_TRACE, 10, L"-> Device %s: deinterlace tech %X, past frames: %u, future frames: %u",
+                WStringFromGUID(pDeviceGuids[i]).c_str(), caps.DeinterlaceTechnology, caps.NumBackwardRefSamples,
+                caps.NumForwardRefSamples));
+
+        // frames are processed as they are decoded, there are no future frames to offer
+        if (caps.NumForwardRefSamples > 0)
+            continue;
+
+        deviceGuid = pDeviceGuids[i];
+        deviceCaps = caps;
+    }
+    CoTaskMemFree(pDeviceGuids);
+
+    if (deviceGuid == GUID_NULL)
+    {
+        DbgLog((LOG_ERROR, 10, L"-> No video processor device deinterlaces this format"));
+        hr = E_FAIL;
+        goto fail;
+    }
+
+    DbgLog((LOG_TRACE, 10, L"-> Using device %s", WStringFromGUID(deviceGuid).c_str()));
+
+    // Drivers do not agree on what selects the field which is rendered: the time of the target frame as
+    // documented, or (NVIDIA) only the field order the processor was created for. A processor created for
+    // the field order which starts with the wanted field, asked for its first field, gives the same
+    // result with both, so one processor is created for each field order.
+    for (int i = 0; i < 2; i++)
+    {
+        DXVA2_VideoDesc videoDesc = m_DeintVideoDesc;
+        videoDesc.SampleFormat.SampleFormat =
+            (i == 0) ? DXVA2_SampleFieldInterleavedEvenFirst : DXVA2_SampleFieldInterleavedOddFirst;
+
+        hr =
+            m_pDeintService->CreateVideoProcessor(deviceGuid, &videoDesc, surfaceDesc.Format, 0, &m_pDeintProcessor[i]);
+        if (FAILED(hr))
+        {
+            DbgLog((LOG_ERROR, 10, L"-> Creating the video processor failed with hr: %X", hr));
+            goto fail;
+        }
+    }
+
+    // The frames are only deinterlaced, the picture controls stay at their neutral values
+    {
+        static const UINT procAmpProps[] = {DXVA2_ProcAmp_Brightness, DXVA2_ProcAmp_Contrast, DXVA2_ProcAmp_Hue,
+                                            DXVA2_ProcAmp_Saturation};
+        DXVA2_Fixed32 *procAmpValues[] = {&m_DeintProcAmp.Brightness, &m_DeintProcAmp.Contrast, &m_DeintProcAmp.Hue,
+                                          &m_DeintProcAmp.Saturation};
+
+        m_DeintProcAmp.Brightness = m_DeintProcAmp.Hue = DXVA2FloatToFixed(0.0f);
+        m_DeintProcAmp.Contrast = m_DeintProcAmp.Saturation = DXVA2FloatToFixed(1.0f);
+
+        for (int i = 0; i < countof(procAmpProps); i++)
+        {
+            DXVA2_ValueRange range{};
+            if ((deviceCaps.ProcAmpControlCaps & procAmpProps[i]) &&
+                SUCCEEDED(m_pDeintService->GetProcAmpRange(deviceGuid, &m_DeintVideoDesc, surfaceDesc.Format,
+                                                           procAmpProps[i], &range)))
+                *procAmpValues[i] = range.DefaultValue;
+        }
+    }
+
+    // surfaces the processor renders into
+    {
+        DXVA2DeintPoolCtx *ctx = new DXVA2DeintPoolCtx();
+        ctx->pService = m_pDeintService;
+        ctx->pService->AddRef();
+        ctx->width = surfaceDesc.Width;
+        ctx->height = surfaceDesc.Height;
+        ctx->format = surfaceDesc.Format;
+        ctx->nMaxSurfaces = DXVA2_DEINT_SURFACES_MAX;
+
+        m_pDeintSurfacePool =
+            av_buffer_pool_init2(sizeof(IDirect3DSurface9 *), ctx, dxva2_deint_surface_alloc, dxva2_deint_pool_free);
+        if (m_pDeintSurfacePool == nullptr)
+        {
+            dxva2_deint_pool_free(ctx);
+            hr = E_OUTOFMEMORY;
+            goto fail;
+        }
+    }
+
+    m_nDeintPastFrames = min(deviceCaps.NumBackwardRefSamples, (UINT)DXVA2_DEINT_PAST_FRAMES);
+    m_bDeintDoubleRate = bDoubleRate;
+    m_rtDeintFrameDuration = rtFrameDuration;
+    m_nDeintFrameCounter = 0;
+
+    return S_OK;
+
+fail:
+    DestroyDeinterlacer();
+    return hr;
+}
+
+// Create the frame of the second field: same properties as the first one, but no buffers
+static LAVFrame *dxva2_alloc_field_frame(ILAVVideoCallback *pCallback, const LAVFrame *pFrame)
+{
+    LAVFrame *pField = nullptr;
+    if (FAILED(pCallback->AllocateFrame(&pField)))
+        return nullptr;
+
+    *pField = *pFrame;
+    memset(pField->data, 0, sizeof(pField->data));
+    memset(pField->stereo, 0, sizeof(pField->stereo));
+    memset(pField->stride, 0, sizeof(pField->stride));
+    pField->destruct = nullptr;
+    pField->priv_data = nullptr;
+    pField->side_data = nullptr;
+    pField->side_data_count = 0;
+
+    for (int i = 0; i < pFrame->side_data_count; i++)
+    {
+        BYTE *pData = AddLAVFrameSideData(pField, pFrame->side_data[i].guidType, pFrame->side_data[i].size);
+        if (pData)
+            memcpy(pData, pFrame->side_data[i].data, pFrame->side_data[i].size);
+    }
+
+    return pField;
+}
+
+// Deinterlace a hardware frame. On success, the frame references a progressive surface of the
+// deinterlacer instead of the decoder surface, and with frame-per-field output ppSecondField receives
+// the frame of the second field. On failure the frame is left untouched.
+HRESULT CDecDXVA2::DeinterlaceFrame(LAVFrame *pFrame, LAVFrame **ppSecondField)
+{
+    AVFrame *src = (AVFrame *)pFrame->priv_data;
+    IDirect3DSurface9 *pSurface = (IDirect3DSurface9 *)pFrame->data[3];
+    const BOOL bDoubleRate = m_pSettings->GetHWAccelDeintOutput() == DeintOutput_FramePerField;
+    HRESULT hr = S_OK;
+
+    *ppSecondField = nullptr;
+
+    // the media type falls back to the frame rate of the input when the decoder does not know one
+    REFERENCE_TIME rtFrameDuration = pFrame->avgFrameDuration;
+    if (rtFrameDuration == AV_NOPTS_VALUE || rtFrameDuration <= 0)
+    {
+        CMediaType &mt = m_pCallback->GetInputMediaType();
+        rtFrameDuration = 0;
+        videoFormatTypeHandler(mt.Format(), mt.FormatType(), nullptr, &rtFrameDuration, nullptr, nullptr);
+    }
+
+    D3DSURFACE_DESC surfaceDesc{};
+    pSurface->GetDesc(&surfaceDesc);
+
+    if (m_pDeintProcessor[0] == nullptr || m_DeintVideoDesc.SampleWidth != surfaceDesc.Width ||
+        m_DeintVideoDesc.SampleHeight != surfaceDesc.Height || m_DeintVideoDesc.Format != surfaceDesc.Format ||
+        m_bDeintDoubleRate != bDoubleRate)
+    {
+        hr = CreateDeinterlacer(surfaceDesc, bDoubleRate, rtFrameDuration);
+        if (FAILED(hr))
+        {
+            // not supported by this device, deliver the frames interlaced from now on
+            m_bDeintFailed = TRUE;
+            return hr;
+        }
+    }
+
+    // The frames are placed on a continuous timeline, the current one last
+    const REFERENCE_TIME rtDeintStart = m_nDeintFrameCounter * m_rtDeintFrameDuration;
+    const RECT rect = {0, 0, (LONG)surfaceDesc.Width, (LONG)surfaceDesc.Height};
+
+    DXVA2_VideoSample samples[DXVA2_DEINT_PAST_FRAMES + 1]{};
+    UINT nSamples = 0;
+    for (int i = (int)m_nDeintPastFrames - 1; i >= 0; i--)
+    {
+        if (m_pDeintPastFrames[i] == nullptr)
+            continue;
+
+        samples[nSamples].Start = rtDeintStart - (i + 1) * m_rtDeintFrameDuration;
+        samples[nSamples].End = samples[nSamples].Start + m_rtDeintFrameDuration;
+        samples[nSamples].SrcSurface = (IDirect3DSurface9 *)m_pDeintPastFrames[i]->data[3];
+        nSamples++;
+    }
+    samples[nSamples].Start = rtDeintStart;
+    samples[nSamples].End = rtDeintStart + m_rtDeintFrameDuration;
+    samples[nSamples].SrcSurface = pSurface;
+    nSamples++;
+
+    for (UINT i = 0; i < nSamples; i++)
+    {
+        samples[i].SampleFormat = pFrame->ext_format;
+        samples[i].SrcRect = rect;
+        samples[i].DstRect = rect;
+        samples[i].PlanarAlpha = DXVA2_Fixed32OpaqueAlpha();
+    }
+
+    DXVA2_VideoProcessBltParams bltParams{};
+    bltParams.TargetFrame = rtDeintStart;
+    bltParams.TargetRect = rect;
+    bltParams.BackgroundColor.Y = 0x1000;
+    bltParams.BackgroundColor.Cb = 0x8000;
+    bltParams.BackgroundColor.Cr = 0x8000;
+    bltParams.BackgroundColor.Alpha = 0xffff;
+    bltParams.DestFormat = pFrame->ext_format;
+    bltParams.DestFormat.SampleFormat = DXVA2_SampleProgressiveFrame;
+    bltParams.ProcAmpValues = m_DeintProcAmp;
+    bltParams.Alpha = DXVA2_Fixed32OpaqueAlpha();
+
+    LAVFrame *pSecondField = nullptr;
+    if (bDoubleRate)
+        pSecondField = dxva2_alloc_field_frame(m_pCallback, pFrame);
+
+    AVBufferRef *pFieldBuffers[2] = {};
+    const int nFields = pSecondField ? 2 : 1;
+    for (int field = 0; field < nFields; field++)
+    {
+        pFieldBuffers[field] = av_buffer_pool_get(m_pDeintSurfacePool);
+        if (pFieldBuffers[field] == nullptr)
+        {
+            hr = E_OUTOFMEMORY;
+            break;
+        }
+
+        // Render the first field of the field order which starts with the wanted field (see CreateDeinterlacer)
+        const BOOL bTopField = (field == 0) ? !!pFrame->tff : !pFrame->tff;
+        for (UINT i = 0; i < nSamples; i++)
+            samples[i].SampleFormat.SampleFormat =
+                bTopField ? DXVA2_SampleFieldInterleavedEvenFirst : DXVA2_SampleFieldInterleavedOddFirst;
+
+        hr = m_pDeintProcessor[bTopField ? 0 : 1]->VideoProcessBlt((IDirect3DSurface9 *)pFieldBuffers[field]->data,
+                                                                   &bltParams, samples, nSamples, nullptr);
+        if (FAILED(hr))
+        {
+            DbgLog((LOG_ERROR, 10, L"CDecDXVA2::DeinterlaceFrame(): Processing failed with hr: %X", hr));
+            m_bDeintFailed = TRUE;
+            av_buffer_unref(&pFieldBuffers[field]);
+            break;
+        }
+    }
+
+    if (FAILED(hr))
+    {
+        // a second field without a picture is dropped
+        ReleaseFrame(&pSecondField);
+
+        // nothing was done to the frame if its own field failed
+        if (pFieldBuffers[0] == nullptr)
+            return hr;
+    }
+
+    // the frames reference the surfaces of the deinterlacer now
+    pFrame->data[3] = pFieldBuffers[0]->data;
+    pFrame->priv_data = pFieldBuffers[0];
+    pFrame->destruct = dxva2_deint_frame_free;
+    pFrame->interlaced = 0;
+
+    if (pSecondField)
+    {
+        pSecondField->data[3] = pFieldBuffers[1]->data;
+        pSecondField->priv_data = pFieldBuffers[1];
+        pSecondField->destruct = dxva2_deint_frame_free;
+        pSecondField->interlaced = 0;
+        pSecondField->repeat = 0;
+
+        if (rtFrameDuration > 0)
+            pFrame->avgFrameDuration = pSecondField->avgFrameDuration = rtFrameDuration / 2;
+
+        // split the time of the frame between the two fields
+        REFERENCE_TIME rtDuration = rtFrameDuration;
+        if (pFrame->rtStop != AV_NOPTS_VALUE && pFrame->rtStop > pFrame->rtStart)
+            rtDuration = pFrame->rtStop - pFrame->rtStart;
+
+        if (pFrame->rtStart != AV_NOPTS_VALUE && rtDuration > 0)
+        {
+            pSecondField->rtStart = pFrame->rtStart + rtDuration / 2;
+            pSecondField->rtStop = pFrame->rtStart + rtDuration;
+            pFrame->rtStop = pSecondField->rtStart;
+        }
+        else
+        {
+            pSecondField->rtStart = pSecondField->rtStop = AV_NOPTS_VALUE;
+        }
+    }
+
+    // the decoded frame is the reference for the next ones
+    if (m_nDeintPastFrames > 0)
+    {
+        av_frame_free(&m_pDeintPastFrames[m_nDeintPastFrames - 1]);
+        for (UINT i = m_nDeintPastFrames - 1; i > 0; i--)
+            m_pDeintPastFrames[i] = m_pDeintPastFrames[i - 1];
+        m_pDeintPastFrames[0] = src;
+    }
+    else
+    {
+        av_frame_free(&src);
+    }
+    m_nDeintFrameCounter++;
+
+    *ppSecondField = pSecondField;
+    return S_OK;
+}
+
+/*
+ * Conversion to 8-bit on the GPU for the copy-back path.
+ *
+ * Surfaces with more than 8 bits are converted to NV12 by the DXVA2 video processor before they are read
+ * back, which halves the data that has to be copied. The NV12 surface takes the place of the decoder or
+ * deinterlacer surface in the frame, its pool works like the one of the deinterlacer.
+ */
+BOOL CDecDXVA2::IsHWConvertEnabled()
+{
+    return !m_bNative && !m_bConvertFailed && m_pSettings->GetHWAccelGPUConvert8Bit() &&
+           (m_eSurfaceFormat == FOURCC_P010 || m_eSurfaceFormat == FOURCC_P016);
+}
+
+void CDecDXVA2::DestroyConverter()
+{
+    // surfaces still used by frames stay valid, the pool is freed when the last one is returned
+    av_buffer_pool_uninit(&m_pConvertSurfacePool);
+    SafeRelease(&m_pConvertProcessor);
+    SafeRelease(&m_pConvertService);
+}
+
+HRESULT CDecDXVA2::CreateConverter(const D3DSURFACE_DESC &surfaceDesc, UINT outputWidth, UINT outputHeight,
+                                   REFERENCE_TIME rtFrameDuration)
+{
+    HRESULT hr = S_OK;
+    D3DFORMAT *pFormats = nullptr;
+    UINT nFormats = 0;
+    BOOL bFormatSupported = FALSE;
+    DXVA2_VideoProcessorCaps caps{};
+
+    DestroyConverter();
+
+    DbgLog((LOG_TRACE, 10, L"CDecDXVA2::CreateConverter(): %ux%u, format %4.4S", surfaceDesc.Width, surfaceDesc.Height,
+            (const char *)&surfaceDesc.Format));
+
+    if (m_pD3DDevMngr == nullptr || m_hDevice == INVALID_HANDLE_VALUE)
+        return E_UNEXPECTED;
+
+    hr = m_pD3DDevMngr->GetVideoService(m_hDevice, IID_IDirectXVideoProcessorService, (void **)&m_pConvertService);
+    if (FAILED(hr))
+    {
+        DbgLog((LOG_ERROR, 10, L"-> Acquiring the video processor service failed with hr: %X", hr));
+        goto fail;
+    }
+
+    if (rtFrameDuration <= 0)
+        rtFrameDuration = 400000;
+
+    ZeroMemory(&m_ConvertVideoDesc, sizeof(m_ConvertVideoDesc));
+    m_ConvertVideoDesc.SampleWidth = surfaceDesc.Width;
+    m_ConvertVideoDesc.SampleHeight = surfaceDesc.Height;
+    m_ConvertVideoDesc.SampleFormat.SampleFormat = DXVA2_SampleProgressiveFrame;
+    m_ConvertVideoDesc.Format = surfaceDesc.Format;
+    m_ConvertVideoDesc.InputSampleFreq.Numerator = 10000000;
+    m_ConvertVideoDesc.InputSampleFreq.Denominator = (UINT)rtFrameDuration;
+    m_ConvertVideoDesc.OutputFrameFreq = m_ConvertVideoDesc.InputSampleFreq;
+
+    // the progressive device does not change the picture other than converting its format
+    hr = m_pConvertService->GetVideoProcessorRenderTargets(DXVA2_VideoProcProgressiveDevice, &m_ConvertVideoDesc,
+                                                           &nFormats, &pFormats);
+    if (FAILED(hr))
+    {
+        DbgLog((LOG_ERROR, 10, L"-> Querying the render targets failed with hr: %X", hr));
+        goto fail;
+    }
+
+    for (UINT i = 0; i < nFormats; i++)
+        bFormatSupported = bFormatSupported || (pFormats[i] == (D3DFORMAT)FOURCC_NV12);
+    CoTaskMemFree(pFormats);
+
+    if (!bFormatSupported)
+    {
+        DbgLog((LOG_ERROR, 10, L"-> The video processor does not convert this format to NV12"));
+        hr = E_FAIL;
+        goto fail;
+    }
+
+    hr = m_pConvertService->CreateVideoProcessor(DXVA2_VideoProcProgressiveDevice, &m_ConvertVideoDesc,
+                                                 (D3DFORMAT)FOURCC_NV12, 0, &m_pConvertProcessor);
+    if (FAILED(hr))
+    {
+        DbgLog((LOG_ERROR, 10, L"-> Creating the video processor failed with hr: %X", hr));
+        goto fail;
+    }
+
+    // The picture controls stay at their neutral values
+    m_ConvertProcAmp.Brightness = m_ConvertProcAmp.Hue = DXVA2FloatToFixed(0.0f);
+    m_ConvertProcAmp.Contrast = m_ConvertProcAmp.Saturation = DXVA2FloatToFixed(1.0f);
+    if (SUCCEEDED(m_pConvertService->GetVideoProcessorCaps(DXVA2_VideoProcProgressiveDevice, &m_ConvertVideoDesc,
+                                                           (D3DFORMAT)FOURCC_NV12, &caps)))
+    {
+        static const UINT procAmpProps[] = {DXVA2_ProcAmp_Brightness, DXVA2_ProcAmp_Contrast, DXVA2_ProcAmp_Hue,
+                                            DXVA2_ProcAmp_Saturation};
+        DXVA2_Fixed32 *procAmpValues[] = {&m_ConvertProcAmp.Brightness, &m_ConvertProcAmp.Contrast,
+                                          &m_ConvertProcAmp.Hue, &m_ConvertProcAmp.Saturation};
+
+        for (int i = 0; i < countof(procAmpProps); i++)
+        {
+            DXVA2_ValueRange range{};
+            if ((caps.ProcAmpControlCaps & procAmpProps[i]) &&
+                SUCCEEDED(m_pConvertService->GetProcAmpRange(DXVA2_VideoProcProgressiveDevice, &m_ConvertVideoDesc,
+                                                             (D3DFORMAT)FOURCC_NV12, procAmpProps[i], &range)))
+                *procAmpValues[i] = range.DefaultValue;
+        }
+    }
+
+    // surfaces the processor renders into
+    {
+        DXVA2DeintPoolCtx *ctx = new DXVA2DeintPoolCtx();
+        ctx->pService = m_pConvertService;
+        ctx->pService->AddRef();
+        ctx->width = outputWidth;
+        ctx->height = outputHeight;
+        ctx->format = (D3DFORMAT)FOURCC_NV12;
+        // with zero-copy output the surfaces stay with the filters downstream for as long as they keep the samples
+        ctx->nMaxSurfaces =
+            DXVA2_DEINT_SURFACES_MAX + (m_pSettings->GetHWAccelZeroCopyOutput() ? DXVA2_ZEROCOPY_SURFACES : 0);
+
+        m_pConvertSurfacePool =
+            av_buffer_pool_init2(sizeof(IDirect3DSurface9 *), ctx, dxva2_deint_surface_alloc, dxva2_deint_pool_free);
+        if (m_pConvertSurfacePool == nullptr)
+        {
+            dxva2_deint_pool_free(ctx);
+            hr = E_OUTOFMEMORY;
+            goto fail;
+        }
+    }
+
+    m_ConvertOutputWidth = outputWidth;
+    m_ConvertOutputHeight = outputHeight;
+
+    return S_OK;
+
+fail:
+    DestroyConverter();
+    return hr;
+}
+
+// Convert a hardware frame to NV12. On success, the frame references a surface of the converter instead
+// of the surface it had. On failure the frame is left untouched, and no further frames are converted.
+HRESULT CDecDXVA2::ConvertFrame(LAVFrame *pFrame)
+{
+    IDirect3DSurface9 *pSurface = (IDirect3DSurface9 *)pFrame->data[3];
+    HRESULT hr = S_OK;
+
+    D3DSURFACE_DESC surfaceDesc{};
+    pSurface->GetDesc(&surfaceDesc);
+
+    // the converted frame is cropped to the picture, which makes it a plain image of the output format
+    UINT outputWidth = surfaceDesc.Width, outputHeight = surfaceDesc.Height;
+    if (pFrame->width > 0 && pFrame->height > 0)
+    {
+        outputWidth = min(outputWidth, (UINT)FFALIGN(pFrame->width, 2));
+        outputHeight = min(outputHeight, (UINT)FFALIGN(pFrame->height, 2));
+    }
+
+    if (m_pConvertProcessor == nullptr || m_ConvertVideoDesc.SampleWidth != surfaceDesc.Width ||
+        m_ConvertVideoDesc.SampleHeight != surfaceDesc.Height || m_ConvertVideoDesc.Format != surfaceDesc.Format ||
+        m_ConvertOutputWidth != outputWidth || m_ConvertOutputHeight != outputHeight)
+    {
+        hr = CreateConverter(surfaceDesc, outputWidth, outputHeight, pFrame->avgFrameDuration);
+        if (FAILED(hr))
+        {
+            m_bConvertFailed = TRUE;
+            return hr;
+        }
+    }
+
+    AVBufferRef *pBuffer = av_buffer_pool_get(m_pConvertSurfacePool);
+    if (pBuffer == nullptr)
+    {
+        m_bConvertFailed = TRUE;
+        return E_OUTOFMEMORY;
+    }
+
+    const RECT rect = {0, 0, (LONG)outputWidth, (LONG)outputHeight};
+    const REFERENCE_TIME rtDuration =
+        10000000LL * m_ConvertVideoDesc.InputSampleFreq.Denominator / m_ConvertVideoDesc.InputSampleFreq.Numerator;
+
+    // the samples are not converted to another color space, both sides are described the same
+    DXVA2_VideoSample sample{};
+    sample.Start = 0;
+    sample.End = rtDuration;
+    sample.SampleFormat = pFrame->ext_format;
+    sample.SampleFormat.SampleFormat = DXVA2_SampleProgressiveFrame;
+    sample.SrcSurface = pSurface;
+    sample.SrcRect = rect;
+    sample.DstRect = rect;
+    sample.PlanarAlpha = DXVA2_Fixed32OpaqueAlpha();
+
+    DXVA2_VideoProcessBltParams bltParams{};
+    bltParams.TargetFrame = 0;
+    bltParams.TargetRect = rect;
+    bltParams.BackgroundColor.Y = 0x1000;
+    bltParams.BackgroundColor.Cb = 0x8000;
+    bltParams.BackgroundColor.Cr = 0x8000;
+    bltParams.BackgroundColor.Alpha = 0xffff;
+    bltParams.DestFormat = sample.SampleFormat;
+    bltParams.ProcAmpValues = m_ConvertProcAmp;
+    bltParams.Alpha = DXVA2_Fixed32OpaqueAlpha();
+
+    hr = m_pConvertProcessor->VideoProcessBlt((IDirect3DSurface9 *)pBuffer->data, &bltParams, &sample, 1, nullptr);
+    if (FAILED(hr))
+    {
+        DbgLog((LOG_ERROR, 10, L"CDecDXVA2::ConvertFrame(): Processing failed with hr: %X", hr));
+        m_bConvertFailed = TRUE;
+        av_buffer_unref(&pBuffer);
+        return hr;
+    }
+
+    // release the surface the frame had, it references the one of the converter now
+    if (pFrame->destruct)
+        pFrame->destruct(pFrame);
+
+    pFrame->data[3] = pBuffer->data;
+    pFrame->priv_data = pBuffer;
+    pFrame->destruct = dxva2_deint_frame_free;
+
+    // The decoder does not reference this surface, it can stay locked for as long as the frame is around.
+    // The surface keeps the device alive on its own.
+    pFrame->flags |= LAV_FRAME_FLAG_DIRECT_DETACHED;
+
+    return S_OK;
+}
+
+// The format of a frame is the one of the surface it references, which may have been converted
+void CDecDXVA2::SetFramePixelFormat(LAVFrame *pFrame)
+{
+    D3DSURFACE_DESC surfaceDesc{};
+    ((IDirect3DSurface9 *)pFrame->data[3])->GetDesc(&surfaceDesc);
+
+    if (surfaceDesc.Format == (D3DFORMAT)FOURCC_NV12)
+    {
+        pFrame->format = pFrame->sw_format = LAVPixFmt_NV12;
+        pFrame->bpp = 8;
+    }
+    else
+    {
+        pFrame->format = pFrame->sw_format = LAVPixFmt_P016;
+        pFrame->bpp = (m_eSurfaceFormat == FOURCC_P016) ? 16 : 10;
+    }
+}
+
 STDMETHODIMP CDecDXVA2::GetPixelFormat(LAVPixelFormat *pPix, int *pBpp, LAVPixelFormat *pPixSoftware)
 {
-    // Output is always NV12 or P010
+    // Output is always NV12 or P010, which the GPU may convert to NV12 before it is read back
+    if (IsHWConvertEnabled())
+    {
+        if (pPix)
+            *pPix = LAVPixFmt_NV12;
+        if (pBpp)
+            *pBpp = 8;
+        if (pPixSoftware)
+            *pPixSoftware = LAVPixFmt_NV12;
+        return S_OK;
+    }
+
     if (pPix)
     {
         if (m_bNative)
@@ -1678,7 +2675,7 @@ __forceinline bool CDecDXVA2::CopyFrame(LAVFrame *pFrame)
 {
     HRESULT hr;
     LPDIRECT3DSURFACE9 pSurface = (LPDIRECT3DSURFACE9)pFrame->data[3];
-    GetPixelFormat(&pFrame->format, &pFrame->bpp, &pFrame->sw_format);
+    SetFramePixelFormat(pFrame);
 
     D3DSURFACE_DESC surfaceDesc;
     pSurface->GetDesc(&surfaceDesc);
@@ -1763,10 +2760,18 @@ static void direct_unlock(LAVFrame *pFrame)
 
 bool CDecDXVA2::DeliverDirect(LAVFrame *pFrame)
 {
-    GetPixelFormat(&pFrame->format, &pFrame->bpp, &pFrame->sw_format);
+    SetFramePixelFormat(pFrame);
     pFrame->direct = true;
-    pFrame->direct_lock = direct_lock;
-    pFrame->direct_unlock = direct_unlock;
+    if (pFrame->destruct == dxva2_readahead_frame_free)
+    {
+        pFrame->direct_lock = dxva2_readahead_lock;
+        pFrame->direct_unlock = dxva2_readahead_unlock;
+    }
+    else
+    {
+        pFrame->direct_lock = direct_lock;
+        pFrame->direct_unlock = direct_unlock;
+    }
 
     Deliver(pFrame);
 

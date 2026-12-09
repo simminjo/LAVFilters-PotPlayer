@@ -23,7 +23,18 @@
 #include "libavcodec/dxva2.h"
 
 #define DXVA2_MAX_SURFACES 64
+#include <memory>
+
 #define DXVA2_QUEUE_SURFACES 4
+
+// Maximum number of previous frames referenced by the hardware deinterlacer
+#define DXVA2_DEINT_PAST_FRAMES 2
+
+// Maximum number of surfaces the hardware deinterlacer renders into. Every deinterlaced frame in the
+// display queue holds one, the margin covers frames still referenced downstream.
+#define DXVA2_DEINT_SURFACES_MAX (DXVA2_QUEUE_SURFACES + 4)
+// surfaces which can additionally be out at the filters downstream, with zero-copy output
+#define DXVA2_ZEROCOPY_SURFACES 16
 
 typedef HRESULT WINAPI pDirect3DCreate9Ex(UINT, IDirect3D9Ex **);
 typedef HRESULT WINAPI pCreateDeviceManager9(UINT *pResetToken, IDirect3DDeviceManager9 **);
@@ -53,6 +64,7 @@ class CDecDXVA2 : public CDecAvcodec
     STDMETHODIMP InitAllocator(IMemAllocator **ppAlloc);
     STDMETHODIMP PostConnect(IPin *pPin);
     STDMETHODIMP_(long) GetBufferCount(long *pMaxBuffers = nullptr);
+    STDMETHODIMP_(BOOL) IsInterlaced(BOOL bAllowGuess);
     STDMETHODIMP_(const WCHAR *) GetDecoderName()
     {
         return m_bNative ? L"dxva2n" : (m_bDirect ? L"dxva2cb direct" : L"dxva2cb");
@@ -86,6 +98,26 @@ class CDecDXVA2 : public CDecAvcodec
     bool CopyFrame(LAVFrame *pFrame);
     bool DeliverDirect(LAVFrame *pFrame);
 
+    // Hardware deinterlacing for the copy-back path
+    BOOL IsHWDeintEnabled();
+    HRESULT CreateDeinterlacer(const D3DSURFACE_DESC &surfaceDesc, BOOL bDoubleRate, REFERENCE_TIME rtFrameDuration);
+    void DestroyDeinterlacer();
+    void ReleaseDeintHistory();
+    HRESULT DeinterlaceFrame(LAVFrame *pFrame, LAVFrame **ppSecondField);
+
+    // Conversion to 8-bit on the GPU for the copy-back path
+    BOOL IsHWConvertEnabled();
+    HRESULT CreateConverter(const D3DSURFACE_DESC &surfaceDesc, UINT outputWidth, UINT outputHeight,
+                            REFERENCE_TIME rtFrameDuration);
+    void DestroyConverter();
+    HRESULT ConvertFrame(LAVFrame *pFrame);
+    void SetFramePixelFormat(LAVFrame *pFrame);
+
+    // Read-ahead of the queued frames in the copy-back path
+    void StartReadAhead(LAVFrame *pFrame);
+    void StopReadAhead();
+    HRESULT QueueDXVA2Frame(LAVFrame *pFrame);
+
   private:
     HRESULT InitD3D(UINT lAdapter);
     HRESULT InitD3DEx(UINT lAdapter);
@@ -96,7 +128,7 @@ class CDecDXVA2 : public CDecAvcodec
 
     HRESULT CreateD3DDeviceManager(IDirect3DDevice9 *pDevice, UINT *pReset, IDirect3DDeviceManager9 **ppManager);
     HRESULT CreateDXVAVideoService(IDirect3DDeviceManager9 *pManager, IDirectXVideoDecoderService **ppService);
-    HRESULT FindVideoServiceConversion(AVCodecID codec, int profile, D3DFORMAT suggestedOutput, GUID *input,
+    HRESULT FindVideoServiceConversion(AVCodecID codec, int profile, int level, D3DFORMAT suggestedOutput, GUID *input,
                                        D3DFORMAT *output);
     HRESULT FindDecoderConfiguration(const GUID &input, const DXVA2_VideoDesc *pDesc,
                                      DXVA2_ConfigPictureDecode *pConfig);
@@ -149,6 +181,34 @@ class CDecDXVA2 : public CDecAvcodec
     LPDIRECT3DSURFACE9 m_pRawSurface[DXVA2_MAX_SURFACES];
 
     BOOL m_bFailHWDecode = FALSE;
+
+    // Video processor used for hardware deinterlacing in the copy-back path
+    IDirectXVideoProcessorService *m_pDeintService = nullptr;
+    // one processor per field order: [0] top field first, [1] bottom field first
+    IDirectXVideoProcessor *m_pDeintProcessor[2] = {};
+    AVBufferPool *m_pDeintSurfacePool = nullptr;
+    DXVA2_VideoDesc m_DeintVideoDesc{};
+    DXVA2_ProcAmpValues m_DeintProcAmp{};
+
+    // previous frames, most recent first, used as reference by the deinterlacer
+    AVFrame *m_pDeintPastFrames[DXVA2_DEINT_PAST_FRAMES] = {};
+    UINT m_nDeintPastFrames = 0;
+
+    BOOL m_bDeintDoubleRate = FALSE;
+    BOOL m_bDeintFailed = FALSE;
+    REFERENCE_TIME m_rtDeintFrameDuration = 0;
+    LONGLONG m_nDeintFrameCounter = 0;
+
+    IDirectXVideoProcessorService *m_pConvertService = nullptr;
+    IDirectXVideoProcessor *m_pConvertProcessor = nullptr;
+    AVBufferPool *m_pConvertSurfacePool = nullptr;
+    DXVA2_VideoDesc m_ConvertVideoDesc{};
+    DXVA2_ProcAmpValues m_ConvertProcAmp{};
+    BOOL m_bConvertFailed = FALSE;
+    UINT m_ConvertOutputWidth = 0;
+    UINT m_ConvertOutputHeight = 0;
+
+    std::shared_ptr<class CDXVA2SurfaceLocker> m_pSurfaceLocker;
 
     LAVFrame *m_FrameQueue[DXVA2_QUEUE_SURFACES];
     int m_FrameQueuePosition = 0;
