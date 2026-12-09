@@ -1,6 +1,18 @@
-; LAV Filters Inno Setup script
+; LAV Filters Inno Setup script (PotPlayer fork)
+;
+; The fork registers the same filters as LAV Filters, both cannot be registered at the same time. This setup
+; therefore keeps the AppId of LAV Filters: it updates an existing installation in place, and running the
+; setup of LAV Filters again goes back to the original.
 
-#include <idp.iss>
+; Build number of the fork, on top of the LAV Filters version
+#define FORK_BUILD "1"
+
+; Define LAV_X64_ONLY (ISCC /DLAV_X64_ONLY) for a setup that only holds the 64-bit filters
+#ifdef LAV_X64_ONLY
+  #define SETUP_SUFFIX "-x64"
+#else
+  #define SETUP_SUFFIX ""
+#endif
 
 ; Include version info
 #define ISPP_INCLUDED
@@ -16,24 +28,32 @@
     #endif
 #endif
 
+; Version of the fork: the LAV Filters version it is based on, and its own build number
+#define FORK_VERSION str(LAV_VERSION_MAJOR) + "." + str(LAV_VERSION_MINOR) + "-" + FORK_BUILD
+
 [Setup]
 AllowCancelDuringInstall  = no
 AllowNoIcons              = yes
 AllowUNCPath              = no
 AppId                     = lavfilters
-AppName                   = LAV Filters
-AppPublisher              = Hendrik Leppkes
-AppPublisherURL           = https://1f0.de/
-AppVerName                = LAV Filters {#=LAV_VERSION_STRING}
-AppVersion                = {#=LAV_VERSION_STRING}
+AppName                   = LAV Filters PotPlayer Fork
+AppPublisher              = simminjo
+AppPublisherURL           = https://github.com/simminjo/LAVFilters-PotPlayer
+AppSupportURL             = https://github.com/simminjo/LAVFilters-PotPlayer/issues
+AppVerName                = LAV Filters PotPlayer Fork {#=FORK_VERSION}
+AppVersion                = {#=FORK_VERSION}
 VersionInfoVersion        = {#=LAV_VERSION_MAJOR}.{#=LAV_VERSION_MINOR}.{#=LAV_VERSION_REVISION}.{#=LAV_VERSION_BUILD}
-VersionInfoCompany        = 1f0.de
+VersionInfoCompany        = simminjo
+VersionInfoDescription    = LAV Filters PotPlayer Fork (unofficial)
 VersionInfoCopyright      = GPLv2
-OutputBaseFilename        = LAVFilters-{#=LAV_VERSION_STRING}
+OutputBaseFilename        = LAVFilters-PotPlayer-{#=FORK_VERSION}{#=SETUP_SUFFIX}
+#ifdef LAV_X64_ONLY
+ArchitecturesAllowed       = x64compatible
+#endif
 OutputDir                 = .
 Compression               = lzma2/ultra64
 SolidCompression          = yes
-MinVersion                = 0,6.0
+MinVersion                = 6.1sp1
 PrivilegesRequired        = admin
 CreateAppDir              = yes
 DefaultDirName            = {pf}\LAV Filters
@@ -50,8 +70,8 @@ SignedUninstaller         = yes
 
 [Messages]
 WelcomeLabel1=[name/ver]
-WelcomeLabel2=This will install [name] on your computer.%n%nIt is recommended that you close all other applications before continuing.
-WinVersionTooLowError=This software only works on Windows XP SP3 and newer.
+WelcomeLabel2=This will install [name] on your computer.%n%nThis is an unofficial fork of LAV Filters. It replaces an installed version of LAV Filters. To go back, run the setup of LAV Filters again.%n%nIt is recommended that you close all other applications before continuing.
+WinVersionTooLowError=This software only works on Windows 7 SP1 and newer.
 
 [Types]
 Name: default; Description: Default
@@ -59,19 +79,19 @@ Name: full;    Description: Full
 Name: custom;  Description: Custom; Flags: iscustom
 
 [Components]
-Name: lavsplitter32; Description: LAV Splitter (x86); Types: default full custom;
+Name: lavsplitter32; Description: LAV Splitter (x86); Types: default full custom; Check: Has32BitFilters;
 Name: lavsplitter64; Description: LAV Splitter (x64); Types: default full custom; Check: IsWin64;
-Name: lavaudio32;    Description: LAV Audio (x86);    Types: default full custom;
+Name: lavaudio32;    Description: LAV Audio (x86);    Types: default full custom; Check: Has32BitFilters;
 Name: lavaudio64;    Description: LAV Audio (x64);    Types: default full custom; Check: IsWin64;
-Name: lavvideo32;    Description: LAV Video (x86);    Types: default full custom;
+Name: lavvideo32;    Description: LAV Video (x86);    Types: default full custom; Check: Has32BitFilters;
 Name: lavvideo64;    Description: LAV Video (x64);    Types: default full custom; Check: IsWin64;
-Name: mvc3d;         Description: H.264 MVC 3D Decoder (extra download); Types: full; ExtraDiskSpaceRequired: 41242624;
 
 [Tasks]
 Name: icons;          Description: "Create Start Menu Shortcuts";
 Name: reset_settings; Description: "Reset Settings"; Flags: checkedonce unchecked; Check: SettingsExistCheck()
 
 [Files]
+#ifndef LAV_X64_ONLY
 Source: bin_Win32\avcodec-lav-63.dll;  DestDir: {app}\x86; Flags: 32bit ignoreversion restartreplace uninsrestartdelete; Components: lavsplitter32 lavaudio32 lavvideo32
 Source: bin_Win32\avfilter-lav-12.dll;  DestDir: {app}\x86; Flags: 32bit ignoreversion restartreplace uninsrestartdelete; Components: lavvideo32
 Source: bin_Win32\avformat-lav-63.dll; DestDir: {app}\x86; Flags: 32bit ignoreversion restartreplace uninsrestartdelete; Components: lavsplitter32 lavaudio32
@@ -84,6 +104,11 @@ Source: bin_Win32\LAVSplitter.ax;      DestDir: {app}\x86; Flags: 32bit regserve
 Source: bin_Win32\LAVVideo.ax;         DestDir: {app}\x86; Flags: 32bit regserver ignoreversion restartreplace uninsrestartdelete; Components: lavvideo32
 Source: bin_Win32\LAVFilters.Dependencies.manifest; DestDir: {app}\x86; Flags: 32bit ignoreversion restartreplace uninsrestartdelete; Components: lavsplitter32 lavaudio32 lavvideo32
 Source: bin_Win32\IntelQuickSyncDecoder.dll; DestDir: {app}\x86; Flags: 32bit ignoreversion restartreplace uninsrestartdelete; Components: lavvideo32
+; Runtime libraries of the MinGW build of FFmpeg
+Source: bin_Win32\libgcc_s_dw2-1.dll;    DestDir: {app}\x86; Flags: 32bit ignoreversion restartreplace uninsrestartdelete; Components: lavsplitter32 lavaudio32 lavvideo32
+Source: bin_Win32\libwinpthread-1.dll;   DestDir: {app}\x86; Flags: 32bit ignoreversion restartreplace uninsrestartdelete; Components: lavsplitter32 lavaudio32 lavvideo32
+Source: bin_Win32\libz-1.dll;            DestDir: {app}\x86; Flags: 32bit ignoreversion restartreplace uninsrestartdelete; Components: lavsplitter32 lavaudio32 lavvideo32
+#endif
 
 Source: bin_x64\avcodec-lav-63.dll;    DestDir: {app}\x64; Flags: 64bit ignoreversion restartreplace uninsrestartdelete; Components: lavsplitter64 lavaudio64 lavvideo64
 Source: bin_x64\avfilter-lav-12.dll;    DestDir: {app}\x64; Flags: 64bit ignoreversion restartreplace uninsrestartdelete; Components: lavvideo64
@@ -97,12 +122,21 @@ Source: bin_x64\LAVSplitter.ax;        DestDir: {app}\x64; Flags: 64bit regserve
 Source: bin_x64\LAVVideo.ax;           DestDir: {app}\x64; Flags: 64bit regserver ignoreversion restartreplace uninsrestartdelete; Components: lavvideo64
 Source: bin_x64\LAVFilters.Dependencies.manifest; DestDir: {app}\x64; Flags: 64bit ignoreversion restartreplace uninsrestartdelete; Components: lavsplitter64 lavaudio64 lavvideo64
 Source: bin_x64\IntelQuickSyncDecoder.dll; DestDir: {app}\x64; Flags: 64bit ignoreversion restartreplace uninsrestartdelete; Components: lavvideo64
+; Runtime libraries of the MinGW build of FFmpeg
+Source: bin_x64\libgcc_s_seh-1.dll;    DestDir: {app}\x64; Flags: 64bit ignoreversion restartreplace uninsrestartdelete; Components: lavsplitter64 lavaudio64 lavvideo64
+Source: bin_x64\libwinpthread-1.dll;   DestDir: {app}\x64; Flags: 64bit ignoreversion restartreplace uninsrestartdelete; Components: lavsplitter64 lavaudio64 lavvideo64
+Source: bin_x64\libz-1.dll;            DestDir: {app}\x64; Flags: 64bit ignoreversion restartreplace uninsrestartdelete; Components: lavsplitter64 lavaudio64 lavvideo64
 
 Source: COPYING;                       DestDir: {app};     Flags: ignoreversion restartreplace uninsrestartdelete
 Source: README.md;                     DestDir: {app};     Flags: ignoreversion restartreplace uninsrestartdelete
 Source: CHANGELOG.txt;                 DestDir: {app};     Flags: ignoreversion restartreplace uninsrestartdelete
 
-Source: thirdparty\contrib\7za.exe;    DestDir: {tmp};     Flags: dontcopy
+Source: docs\PERFORMANCE.md;           DestDir: {app}\docs; Flags: ignoreversion restartreplace uninsrestartdelete
+
+[InstallDelete]
+; Shortcuts of LAV Filters that do not belong to the fork
+Type: files; Name: "{group}\Visit LAV Filters Home Page.url"
+Type: files; Name: "{group}\Visit LAV Filters on Doom9.url"
 
 [UninstallDelete]
 Type: files; Name: {app}\x86\libmfxsw32.dll
@@ -115,8 +149,7 @@ Name: {group}\LAV Audio Configuration;           Filename: rundll32.exe; Paramet
 Name: {group}\LAV Audio Configuration;           Filename: rundll32.exe; Parameters: """{app}\x64\LAVAudio.ax"",OpenConfiguration"; WorkingDir: {app}\x64; IconFilename: {app}\x64\LAVAudio.ax; IconIndex: 0; Tasks: icons; Components: lavaudio64 AND NOT lavaudio32
 Name: {group}\LAV Video Configuration;           Filename: rundll32.exe; Parameters: """{app}\x86\LAVVideo.ax"",OpenConfiguration"; WorkingDir: {app}\x86; IconFilename: {app}\x86\LAVVideo.ax; IconIndex: 0; Tasks: icons; Components: lavvideo32
 Name: {group}\LAV Video Configuration;           Filename: rundll32.exe; Parameters: """{app}\x64\LAVVideo.ax"",OpenConfiguration"; WorkingDir: {app}\x64; IconFilename: {app}\x64\LAVVideo.ax; IconIndex: 0; Tasks: icons; Components: lavvideo64 AND NOT lavvideo32
-Name: {group}\Visit LAV Filters Home Page;       Filename: "https://1f0.de/"; Tasks: icons
-Name: {group}\Visit LAV Filters on Doom9;        Filename: "https://forum.doom9.org/showthread.php?t=156191"; Tasks: icons
+Name: {group}\Visit the PotPlayer Fork on GitHub; Filename: "https://github.com/simminjo/LAVFilters-PotPlayer"; Tasks: icons
 Name: {group}\Uninstall LAV Filters;             Filename: {uninstallexe}; Tasks: icons
 
 [Registry]
@@ -166,6 +199,15 @@ function Is_SSE2_Supported(): Boolean;
 begin
   // PF_XMMI64_INSTRUCTIONS_AVAILABLE
   Result := IsProcessorFeaturePresent(10);
+end;
+
+function Has32BitFilters(): Boolean;
+begin
+#ifdef LAV_X64_ONLY
+  Result := False;
+#else
+  Result := True;
+#endif
 end;
 
 function SettingsExistCheck(): Boolean;
@@ -404,33 +446,9 @@ begin
   RegDeleteKeyIncludingSubkeys(HKCU, 'Software\LAV');
 end;
 
-procedure DoUnzip(source: String; targetdir: String);
-var
-    unzipTool: String;
-    ReturnCode: Integer;
-begin
-    // source contains tmp constant, so resolve it to path name
-    source := ExpandConstant(source);
-
-    unzipTool := ExpandConstant('{tmp}\7za.exe');
-
-    if not FileExists(unzipTool)
-    then MsgBox('UnzipTool not found: ' + unzipTool, mbError, MB_OK)
-    else if not FileExists(source)
-    then MsgBox('File was not found while trying to unzip: ' + source, mbError, MB_OK)
-    else begin
-         if Exec(unzipTool, ' x "' + source + '" -o"' + targetdir + '" -y',
-                 '', SW_HIDE, ewWaitUntilTerminated, ReturnCode) = false
-         then begin
-             MsgBox('Unzip failed:' + source, mbError, MB_OK)
-         end;
-    end;
-end;
-
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   i: Integer;
-  targetPath : String;
 begin
   if (CurStep = ssPostInstall) then begin
     if IsTaskSelected('reset_settings') then
@@ -449,34 +467,6 @@ begin
             end;
             RegWriteDWordValue(HKCU, LavSplitterFormatsReg, SplitterFormats[i].id, Ord(SplitterPage.Values[i]));
           end;
-      end;
-
-      if IsComponentSelected('mvc3d') then
-      begin
-        ExtractTemporaryFile('7za.exe');
-        targetPath := ExpandConstant('{tmp}\');
-        if IsComponentSelected('lavvideo32') then
-          DoUnzip(targetPath + 'libmfxsw32-v3.7z', ExpandConstant('{app}\x86'));
-        if IsComponentSelected('lavvideo64') then
-          DoUnzip(targetPath + 'libmfxsw64-v3.7z', ExpandConstant('{app}\x64'));
-      end;
-  end;
-end;
-
-procedure CurPageChanged(CurPageID: Integer);
-begin
-    if CurPageID = wpReady then
-    begin
-      // User can navigate to 'Ready to install' page several times, so we
-      // need to clear file list to ensure that only needed files are added.
-      idpClearFiles;
-
-      if IsComponentSelected('mvc3d') then
-      begin
-        if IsComponentSelected('lavvideo32') then
-          idpAddFile('https://files.1f0.de/lavf/plugins/libmfxsw32-v3.7z', ExpandConstant('{tmp}\libmfxsw32-v3.7z'));
-        if IsComponentSelected('lavvideo64') then
-          idpAddFile('https://files.1f0.de/lavf/plugins/libmfxsw64-v3.7z', ExpandConstant('{tmp}\libmfxsw64-v3.7z'));
       end;
   end;
 end;
@@ -541,5 +531,4 @@ begin
   WizardForm.TasksList.Top    := 0;
   WizardForm.TasksList.Height := PageFromID(wpSelectTasks).SurfaceHeight;
 
-  idpDownloadAfter(wpReady);
 end;
