@@ -1,6 +1,8 @@
 LAV Filters - PotPlayer fork
 =============================
 
+**[Download the setup (latest release)](https://github.com/simminjo/LAVFilters-PotPlayer/releases/latest)** · **[설치 파일 받기 (최신 릴리스)](https://github.com/simminjo/LAVFilters-PotPlayer/releases/latest)**
+
 [한국어 설명은 아래에 있습니다.](#한국어)
 
 This is an unofficial fork of [LAV Filters](https://github.com/Nevcairiel/LAVFilters) 0.83. It changes the
@@ -8,6 +10,9 @@ copy-back modes of LAV Video (D3D11 and DXVA2 copy-back) to use less CPU with hi
 made for and tested with PotPlayer on one system: a GeForce GTX 1650 with an older quad-thread CPU, playing
 3840x2160 60 fps 12-bit HEVC. It is not affiliated with or supported by the LAV Filters project. Problems with
 this fork should not be reported there.
+
+The setup is on the [releases page](https://github.com/simminjo/LAVFilters-PotPlayer/releases/latest). It replaces an installed LAV Filters; to go back, run the setup of
+LAV Filters again.
 
 What is different from LAV Filters 0.83:
 
@@ -39,6 +44,9 @@ copy-back)이 고해상도 영상에서 CPU를 덜 쓰도록 고쳤습니다. �
 4스레드 CPU가 달린 PC 한 대에서 3840x2160 60fps 12-bit HEVC 영상으로 검증했습니다. LAV Filters 프로젝트와는 관계가
 없으며, 이 포크의 문제는 원본 프로젝트가 아니라 [이 저장소의 이슈](https://github.com/simminjo/LAVFilters-PotPlayer/issues)에
 올려 주세요.
+
+**설치 파일은 [릴리스 페이지](https://github.com/simminjo/LAVFilters-PotPlayer/releases/latest)에서 받을 수 있습니다.** 설치하면 기존에 설치된 LAV Filters를
+대체하며, 되돌리려면 공식 LAV Filters 설치 파일을 다시 실행하면 됩니다.
 
 LAV Filters 0.83과 다른 점:
 
