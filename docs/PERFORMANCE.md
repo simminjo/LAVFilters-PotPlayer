@@ -46,10 +46,14 @@ These are from before the options further down existed, so they show the change 
 | | this fork | 275 fps | 3.8 ms |
 
 The official build stays below the 60 frames per second of the file, so it cannot play it in real time on this
-system. This is what started the work: with D3D11 as the hardware decoder, the playback information of
-PotPlayer showed less than 20 frames per second for this file. That figure was read from the player before any
-of the changes (with LAV Filters 0.81) and was not recorded with the bench used for the tables here. After the
-changes the same file plays at 60 frames per second without dropped frames (tables below).
+system even when the GPU decodes.
+
+What started the work was worse than that: with D3D11 selected as the hardware decoder, the playback
+information of PotPlayer showed less than 20 frames per second for this file, and that hardware decoding was
+not in use, the file was being decoded in software. This was read from the player before any of the changes
+(with LAV Filters 0.81); it was not recorded with the bench used for the tables here, and why the decoder fell
+back to software at that time was not investigated. After the changes the same file plays at 60 frames per
+second without dropped frames (tables below).
 
 For one 4K 16-bit frame (24.9 MB) the wait for the download from the GPU was 4.7 ms when it was requested at
 delivery, and 0.07 ms once the copy had been queued ahead. The copy into the buffer of the next filter took
