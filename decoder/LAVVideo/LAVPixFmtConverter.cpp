@@ -520,6 +520,13 @@ void CLAVPixFmtConverter::SelectConvertFunctionDirect()
     m_bDirectMode = FALSE;
 
     int cpu = av_get_cpu_flags();
+
+    // Software prefetching helps the direct copies on older CPUs, on which the hardware prefetcher does not keep
+    // up with them. It has only been found to help on CPUs from before AVX2, newer ones are left to themselves.
+    m_bDirectPrefetch = (cpu & AV_CPU_FLAG_SSE2) && !(cpu & AV_CPU_FLAG_AVX2);
+    m_bDirectPlaneCopy = (m_InputPixFmt == LAVPixFmt_NV12 && m_OutputPixFmt == LAVOutPixFmt_NV12) ||
+                         (m_InputPixFmt == LAVPixFmt_P016 &&
+                          (m_OutputPixFmt == LAVOutPixFmt_P010 || m_OutputPixFmt == LAVOutPixFmt_P016));
     if ((m_InputPixFmt == LAVPixFmt_NV12 && m_OutputPixFmt == LAVOutPixFmt_NV12) ||
         (m_InputPixFmt == LAVPixFmt_P016 &&
          (m_OutputPixFmt == LAVOutPixFmt_P010 || m_OutputPixFmt == LAVOutPixFmt_P016)))

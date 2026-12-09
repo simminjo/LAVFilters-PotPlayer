@@ -116,6 +116,9 @@ class CLAVPixFmtConverter
 
     BOOL IsRGBConverterActive() { return m_bRGBConverter; }
     BOOL IsDirectModeSupported(uintptr_t dst, ptrdiff_t stride);
+    // The direct conversion is a plain copy of a NV12-like image (NV12, P010, P016)
+    BOOL IsDirectPlaneCopy() { return m_bDirectMode && m_bDirectPlaneCopy; }
+    int GetOutputCodedBytes() { return lav_pixfmt_desc[m_OutputPixFmt].codedbytes; }
 
     DWORD GetImageSize(int width, int height, LAVOutPixFmts pixFmt = LAVOutPixFmt_None);
 
@@ -212,6 +215,8 @@ class CLAVPixFmtConverter
     int m_InBpp = 0;
 
     BOOL m_bDirectMode = false;
+    BOOL m_bDirectPrefetch = false;
+    BOOL m_bDirectPlaneCopy = false;
 
     int swsWidth = 0;
     int swsHeight = 0;

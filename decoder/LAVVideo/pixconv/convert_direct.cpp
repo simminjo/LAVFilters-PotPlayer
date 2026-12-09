@@ -25,8 +25,18 @@
 #include "pixconv_sse2_templates.h"
 
 // This function is only designed for NV12-like pixel formats, like NV12, P010, P016, ...
+// The surfaces read here are large and were just written by the GPU driver, so they are not in the cache, and
+// the hardware prefetcher of older CPUs does not keep up with a copy that is otherwise only limited by the
+// memory bandwidth. Asking for the data some lines of cache ahead makes the copy noticeably faster on those,
+// see m_bDirectPrefetch. Prefetching does not fault, reading ahead past the end of the buffer is harmless.
+#define PIXCONV_PREFETCH_DISTANCE 1024
+#define PIXCONV_PREFETCH_DIRECT(src) \
+    if (bPrefetch)                   \
+        _mm_prefetch((const char *)(src) + PIXCONV_PREFETCH_DISTANCE, _MM_HINT_NTA)
+
 DECLARE_CONV_FUNC_IMPL(plane_copy_direct_nv12_sse4)
 {
+    const bool bPrefetch = !!m_bDirectPrefetch;
     const ptrdiff_t inStride = srcStride[0];
     const ptrdiff_t outStride = dstStride[0];
     const ptrdiff_t chromaHeight = (height >> 1);
@@ -47,6 +57,7 @@ DECLARE_CONV_FUNC_IMPL(plane_copy_direct_nv12_sse4)
         uint8_t *dy = (dst[0] + line * outStride);
         for (i = 0; i < (stride - 63); i += 64)
         {
+            PIXCONV_PREFETCH_DIRECT(y + i);
             PIXCONV_STREAM_LOAD(xmm0, y + i + 0);
             PIXCONV_STREAM_LOAD(xmm1, y + i + 16);
             PIXCONV_STREAM_LOAD(xmm2, y + i + 32);
@@ -73,6 +84,7 @@ DECLARE_CONV_FUNC_IMPL(plane_copy_direct_nv12_sse4)
         uint8_t *duv = (dst[1] + line * outStride);
         for (i = 0; i < (stride - 63); i += 64)
         {
+            PIXCONV_PREFETCH_DIRECT(uv + i);
             PIXCONV_STREAM_LOAD(xmm0, uv + i + 0);
             PIXCONV_STREAM_LOAD(xmm1, uv + i + 16);
             PIXCONV_STREAM_LOAD(xmm2, uv + i + 32);
@@ -98,6 +110,7 @@ DECLARE_CONV_FUNC_IMPL(plane_copy_direct_nv12_sse4)
 
 DECLARE_CONV_FUNC_IMPL(plane_copy_direct_sse4)
 {
+    const bool bPrefetch = !!m_bDirectPrefetch;
     LAVOutPixFmtDesc desc = lav_pixfmt_desc[outputFormat];
 
     const int widthBytes = width * desc.codedbytes;
@@ -122,6 +135,7 @@ DECLARE_CONV_FUNC_IMPL(plane_copy_direct_sse4)
             ptrdiff_t i;
             for (i = 0; i < (planeWidth - 63); i += 64)
             {
+                PIXCONV_PREFETCH_DIRECT(srcLinePtr + i);
                 PIXCONV_STREAM_LOAD(r1, srcLinePtr + i + 0)
                 PIXCONV_STREAM_LOAD(r2, srcLinePtr + i + 16);
                 PIXCONV_STREAM_LOAD(r3, srcLinePtr + i + 32);
@@ -147,6 +161,7 @@ DECLARE_CONV_FUNC_IMPL(plane_copy_direct_sse4)
 
 DECLARE_CONV_FUNC_IMPL(convert_nv12_yv12_direct_sse4)
 {
+    const bool bPrefetch = !!m_bDirectPrefetch;
     const ptrdiff_t inStride = srcStride[0];
     const ptrdiff_t outStride = dstStride[0];
     const ptrdiff_t outChromaStride = dstStride[1];
@@ -167,6 +182,7 @@ DECLARE_CONV_FUNC_IMPL(convert_nv12_yv12_direct_sse4)
         uint8_t *dy = (dst[0] + line * outStride);
         for (i = 0; i < (stride - 63); i += 64)
         {
+            PIXCONV_PREFETCH_DIRECT(y + i);
             PIXCONV_STREAM_LOAD(xmm0, y + i + 0);
             PIXCONV_STREAM_LOAD(xmm1, y + i + 16);
             PIXCONV_STREAM_LOAD(xmm2, y + i + 32);
@@ -194,6 +210,7 @@ DECLARE_CONV_FUNC_IMPL(convert_nv12_yv12_direct_sse4)
         uint8_t *du = (dst[2] + line * outChromaStride);
         for (i = 0; i < (stride - 63); i += 64)
         {
+            PIXCONV_PREFETCH_DIRECT(uv + i);
             PIXCONV_STREAM_LOAD(xmm0, uv + i + 0);
             PIXCONV_STREAM_LOAD(xmm1, uv + i + 16);
             PIXCONV_STREAM_LOAD(xmm2, uv + i + 32);
@@ -246,6 +263,7 @@ DECLARE_CONV_FUNC_IMPL(convert_nv12_yv12_direct_sse4)
 
 DECLARE_CONV_FUNC_IMPL(convert_p010_nv12_direct_sse4)
 {
+    const bool bPrefetch = !!m_bDirectPrefetch;
     const ptrdiff_t inStride = srcStride[0];
     const ptrdiff_t outStride = dstStride[0];
     const ptrdiff_t chromaHeight = (height >> 1);
@@ -285,6 +303,7 @@ DECLARE_CONV_FUNC_IMPL(convert_p010_nv12_direct_sse4)
 
         for (i = 0; i < (stride - 63); i += 64)
         {
+            PIXCONV_PREFETCH_DIRECT(y + i);
             PIXCONV_STREAM_LOAD(xmm0, y + i + 0);
             PIXCONV_STREAM_LOAD(xmm1, y + i + 16);
             PIXCONV_STREAM_LOAD(xmm2, y + i + 32);
@@ -343,6 +362,7 @@ DECLARE_CONV_FUNC_IMPL(convert_p010_nv12_direct_sse4)
 
         for (i = 0; i < (stride - 63); i += 64)
         {
+            PIXCONV_PREFETCH_DIRECT(uv + i);
             PIXCONV_STREAM_LOAD(xmm0, uv + i + 0);
             PIXCONV_STREAM_LOAD(xmm1, uv + i + 16);
             PIXCONV_STREAM_LOAD(xmm2, uv + i + 32);
@@ -385,6 +405,7 @@ DECLARE_CONV_FUNC_IMPL(convert_p010_nv12_direct_sse4)
 
 DECLARE_CONV_FUNC_IMPL(convert_y210_p210_direct_sse4)
 {
+    const bool bPrefetch = !!m_bDirectPrefetch;
     const ptrdiff_t inStride = srcStride[0];
     const ptrdiff_t outStride = dstStride[0];
 
@@ -402,6 +423,7 @@ DECLARE_CONV_FUNC_IMPL(convert_y210_p210_direct_sse4)
         uint8_t *dstUV = dst[1] + line * dstStride[1];
         for (i = 0; i < (stride - 63); i += 64)
         {
+            PIXCONV_PREFETCH_DIRECT(srcLine + i);
             PIXCONV_STREAM_LOAD(xmm0, srcLine + i + 0); // Y0 U Y1 V
             PIXCONV_STREAM_LOAD(xmm1, srcLine + i + 16);
             PIXCONV_STREAM_LOAD(xmm2, srcLine + i + 32);
@@ -438,6 +460,7 @@ DECLARE_CONV_FUNC_IMPL(convert_y210_p210_direct_sse4)
 
 DECLARE_CONV_FUNC_IMPL(convert_yuy2_yv16_direct_sse4)
 {
+    const bool bPrefetch = !!m_bDirectPrefetch;
     const ptrdiff_t inStride = srcStride[0];
     const ptrdiff_t outStride = dstStride[0];
 
@@ -456,6 +479,7 @@ DECLARE_CONV_FUNC_IMPL(convert_yuy2_yv16_direct_sse4)
         uint8_t *dstU = dst[2] + line * dstStride[2];
         for (i = 0; i < (stride - 63); i += 64)
         {
+            PIXCONV_PREFETCH_DIRECT(srcLine + i);
             PIXCONV_STREAM_LOAD(xmm0, srcLine + i + 0); // Y0 U Y1 V
             PIXCONV_STREAM_LOAD(xmm1, srcLine + i + 16);
             PIXCONV_STREAM_LOAD(xmm2, srcLine + i + 32);
