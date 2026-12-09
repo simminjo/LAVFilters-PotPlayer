@@ -36,6 +36,14 @@ extern "C"
 
 #define D3D11_QUEUE_SURFACES 4
 
+// Maximum number of staging textures used by the direct copy-back path. Every frame in the
+// display queue holds one, plus the frame currently being copied out downstream; the margin
+// covers frames still referenced downstream. Textures are only created on demand.
+#define D3D11_STAGING_POOL_MAX (D3D11_QUEUE_SURFACES + 4)
+
+// Maximum number of previous frames referenced by the hardware deinterlacer
+#define D3D11_DEINT_PAST_FRAMES 2
+
 typedef HRESULT(WINAPI *PFN_CREATE_DXGI_FACTORY1)(REFIID riid, void **ppFactory);
 
 class CDecD3D11 : public CDecAvcodec
@@ -55,6 +63,7 @@ class CDecD3D11 : public CDecAvcodec
     STDMETHODIMP PostConnect(IPin *pPin);
     STDMETHODIMP BreakConnect();
     STDMETHODIMP_(long) GetBufferCount(long *pMaxBuffers = nullptr);
+    STDMETHODIMP_(BOOL) IsInterlaced(BOOL bAllowGuess);
     STDMETHODIMP_(const WCHAR *) GetDecoderName()
     {
         return m_bReadBackFallback ? (m_bDirect ? L"d3d11 cb direct" : L"d3d11 cb") : L"d3d11 native";
@@ -80,6 +89,30 @@ class CDecD3D11 : public CDecAvcodec
     HRESULT DeliverD3D11Frame(LAVFrame *pFrame);
     HRESULT DeliverD3D11Readback(LAVFrame *pFrame);
     HRESULT DeliverD3D11ReadbackDirect(LAVFrame *pFrame);
+    HRESULT StartD3D11ReadbackDirect(LAVFrame *pFrame);
+    HRESULT ReadbackTextureDirect(LAVFrame *pFrame, ID3D11Texture2D *pTexture, UINT nSubresource);
+    HRESULT QueueD3D11Frame(LAVFrame *pFrame);
+    HRESULT AcquireStagingTexture(const D3D11_TEXTURE2D_DESC &videoTexDesc, AVBufferRef **ppBuffer);
+    void ReleaseStagingPool();
+
+    // Hardware deinterlacing for the copy-back path
+    BOOL IsHWDeintEnabled();
+    BOOL IsHWConvertEnabled();
+    DXGI_FORMAT GetReadbackFormat();
+    HRESULT CreateDeinterlacer(const D3D11_TEXTURE2D_DESC &videoTexDesc, DXGI_FORMAT outputFormat, UINT outputWidth,
+                               UINT outputHeight, BOOL bDoubleRate, REFERENCE_TIME rtFrameDuration);
+    void DestroyDeinterlacer();
+    void ReleaseDeintHistory();
+    HRESULT GetDeintInputView(ID3D11Texture2D *pTexture, UINT nSlice, ID3D11VideoProcessorInputView **ppView);
+    HRESULT ProcessFrame(LAVFrame *pFrame, LAVFrame **ppSecondField);
+
+    // Conversion to 8-bit with a pixel shader, for the copy-back path
+    BOOL IsShaderConvertEnabled();
+    HRESULT CreateShaderConverter(DXGI_FORMAT sourceFormat, UINT width, UINT height);
+    void DestroyShaderConverter();
+    void ReleaseShaderInputViews();
+    HRESULT GetShaderInputViews(ID3D11Texture2D *pTexture, UINT nSlice, ID3D11ShaderResourceView **ppViews);
+    HRESULT ShaderConvertTexture(ID3D11Texture2D *pTexture, UINT nSlice);
 
     BOOL IsHardwareAccelerator() { return TRUE; }
 
@@ -126,7 +159,56 @@ class CDecD3D11 : public CDecAvcodec
 
     BOOL m_bP016ToP010Fallback = FALSE;
 
-    ID3D11Texture2D *m_pD3D11StagingTexture = nullptr;
+    // CPU-readable staging textures for the direct copy-back path, and the format they were created for
+    AVBufferPool *m_pStagingPool = nullptr;
+    D3D11_TEXTURE2D_DESC m_StagingTexDesc{};
+
+    // Video processor used for hardware deinterlacing in the copy-back path
+    ID3D11VideoProcessorEnumerator *m_pDeintEnum = nullptr;
+    ID3D11VideoProcessor *m_pDeintProcessor = nullptr;
+    ID3D11Texture2D *m_pDeintTexture = nullptr;
+    ID3D11VideoProcessorOutputView *m_pDeintOutputView = nullptr;
+    D3D11_TEXTURE2D_DESC m_DeintTexDesc{};
+
+    // input views of the decoder texture array, one per slice, created on demand
+    ID3D11Texture2D *m_pDeintInputTexture = nullptr;
+    ID3D11VideoProcessorInputView **m_pDeintInputViews = nullptr;
+    UINT m_nDeintInputViews = 0;
+
+    // previous frames, most recent first, used as reference by the deinterlacer
+    AVFrame *m_pDeintPastFrames[D3D11_DEINT_PAST_FRAMES] = {};
+    UINT m_nDeintPastFrames = 0;
+
+    BOOL m_bDeintDoubleRate = FALSE;
+    BOOL m_bDeintFailed = FALSE;
+    BOOL m_bDeintAvailable = FALSE;
+    BOOL m_bConvertFailed = FALSE;
+    DXGI_FORMAT m_DeintOutputFormat = DXGI_FORMAT_UNKNOWN;
+    UINT m_DeintOutputWidth = 0;
+    UINT m_DeintOutputHeight = 0;
+    UINT m_nDeintFrameCounter = 0;
+
+    // Pixel shader used to convert to 8-bit in the copy-back path
+    ID3D11VertexShader *m_pConvVertexShader = nullptr;
+    ID3D11PixelShader *m_pConvPixelShader = nullptr;
+    ID3D11Buffer *m_pConvConstants[2] = {};
+    ID3D11ShaderResourceView *m_pConvThresholdView = nullptr;
+    ID3D11Texture2D *m_pConvTarget = nullptr;
+    ID3D11RenderTargetView *m_pConvTargetViews[2] = {};
+    DXGI_FORMAT m_ConvSourceFormat = DXGI_FORMAT_UNKNOWN;
+    UINT m_ConvWidth = 0;
+    UINT m_ConvHeight = 0;
+
+    // views of the planes of the texture the shader reads, two per slice, created on demand
+    ID3D11Texture2D *m_pConvInputTexture = nullptr;
+    ID3D11ShaderResourceView **m_pConvInputViews = nullptr;
+    UINT m_nConvInputViews = 0;
+
+    // stands in for surfaces which a shader cannot read
+    ID3D11Texture2D *m_pConvCopyTexture = nullptr;
+
+    BOOL m_bShaderFailed = FALSE;
+    uint32_t m_nConvRandom = 0x9e3779b9;
 
     LAVFrame *m_FrameQueue[D3D11_QUEUE_SURFACES];
     int m_FrameQueuePosition = 0;
