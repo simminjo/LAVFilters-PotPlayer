@@ -30,6 +30,11 @@ What is different from LAV Filters 0.83:
 - Software prefetching in the copy loops on CPUs without AVX2.
 - CUVID and QuickSync are no longer offered in the list of hardware decoders.
 
+Where it started: on the test system, with D3D11 as the hardware decoder, the 4K 60 fps 12-bit test file played
+at what looked like less than 20 frames per second in PotPlayer (seen in the player, not measured). The official
+build decodes it at 51 frames per second at most there, less than the file needs. With this fork it plays at 60
+frames per second without dropped frames (measured with the EVR renderer).
+
 With all of this, the CPU usage of PotPlayer playing the test file went from 20.6% to about 14% on the test
 system. All measurements, and what was and was not tested, are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
@@ -63,6 +68,11 @@ LAV Filters 0.83과 다른 점:
   끄세요.
 - AVX2가 없는 CPU에서 복사 루프에 소프트웨어 프리페치를 씁니다.
 - 하드웨어 디코더 목록에서 CUVID와 QuickSync를 뺐습니다.
+
+시작한 계기: 테스트 PC(GTX 1650)에서 하드웨어 디코더를 D3D11로 두면 4K 60fps 12-bit 테스트 영상이 팟플레이어에서
+체감상 20fps도 나오지 않았습니다(플레이어에서 본 증상이며 도구로 잰 수치는 아닙니다). 공식 빌드는 이 PC에서 이
+영상을 최대 51fps로밖에 처리하지 못해 영상이 요구하는 60fps에 못 미칩니다. 이 포크에서는 프레임 드롭 없이
+60fps로 재생됩니다(EVR 렌더러로 측정).
 
 테스트 PC에서 팟플레이어의 CPU 사용률은 테스트 영상 재생 기준 20.6%에서 약 14%로 내려갔습니다.
 

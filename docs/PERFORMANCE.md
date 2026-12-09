@@ -45,6 +45,12 @@ These are from before the options further down existed, so they show the change 
 | A lower resolution HEVC file, D3D11 copy-back | LAV Filters 0.83 | 215 fps | 4.9 ms |
 | | this fork | 275 fps | 3.8 ms |
 
+The official build stays below the 60 frames per second of the file, so it cannot play it in real time on this
+system. This is what started the work: with D3D11 as the hardware decoder, PotPlayer showed this file at what
+looked like less than 20 frames per second. That figure is what the user saw in the player before any of the
+changes (with LAV Filters 0.81); it was not measured with a tool. After the changes the same file plays at 60
+frames per second without dropped frames (tables below).
+
 For one 4K 16-bit frame (24.9 MB) the wait for the download from the GPU was 4.7 ms when it was requested at
 delivery, and 0.07 ms once the copy had been queued ahead. The copy into the buffer of the next filter took
 5.7 ms, which is what the later changes went after.
