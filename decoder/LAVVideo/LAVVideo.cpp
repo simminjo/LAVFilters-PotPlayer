@@ -156,6 +156,8 @@ HRESULT CLAVVideo::LoadDefaults()
     m_settings.HWAccelResFlags = LAVHWResFlag_SD | LAVHWResFlag_HD | LAVHWResFlag_UHD;
 
     m_settings.HWAccelCUVIDXVA = TRUE;
+    m_settings.HWAccelGPUConvert8Bit = FALSE;
+    m_settings.HWAccelZeroCopyOutput = FALSE;
 
     m_settings.HWDeintMode = HWDeintMode_Weave;
     m_settings.HWDeintOutput = DeintOutput_FramePerField;
@@ -354,6 +356,14 @@ HRESULT CLAVVideo::ReadSettings(HKEY rootKey)
         bFlag = regHW.ReadBOOL(L"HWAccelCUVIDXVA", hr);
         if (SUCCEEDED(hr))
             m_settings.HWAccelCUVIDXVA = bFlag;
+
+        bFlag = regHW.ReadBOOL(L"HWAccelGPUConvert8Bit", hr);
+        if (SUCCEEDED(hr))
+            m_settings.HWAccelGPUConvert8Bit = bFlag;
+
+        bFlag = regHW.ReadBOOL(L"HWAccelZeroCopyOutput", hr);
+        if (SUCCEEDED(hr))
+            m_settings.HWAccelZeroCopyOutput = bFlag;
     }
 
     return S_OK;
@@ -419,6 +429,8 @@ HRESULT CLAVVideo::SaveSettings()
         regHW.WriteDWORD(L"HWAccelDeviceD3D11Desc", m_settings.HWAccelDeviceD3D11Desc);
 
         regHW.WriteBOOL(L"HWAccelCUVIDXVA", m_settings.HWAccelCUVIDXVA);
+        regHW.WriteBOOL(L"HWAccelGPUConvert8Bit", m_settings.HWAccelGPUConvert8Bit);
+        regHW.WriteBOOL(L"HWAccelZeroCopyOutput", m_settings.HWAccelZeroCopyOutput);
 
         reg.WriteDWORD(L"SWDeintMode", m_settings.SWDeintMode);
         reg.WriteDWORD(L"SWDeintOutput", m_settings.SWDeintOutput);
@@ -1788,6 +1800,141 @@ STDMETHODIMP CLAVVideo::ReleaseFrame(LAVFrame **ppFrame)
     return S_OK;
 }
 
+/*
+ * Zero-copy output of direct frames.
+ *
+ * A direct frame is normally copied (or converted) from the buffer of the decoder into the buffer of the sample
+ * which is delivered. If the buffer of the decoder already is the image the output expects, the copy can be
+ * skipped by delivering a sample which points into the buffer of the decoder instead.
+ *
+ * This sample wraps the one from the allocator of the connection: the buffer and its size are those of the
+ * frame, everything else (times, flags, media type, side data) is the business of the wrapped sample. It takes
+ * over the buffers of the frame and keeps them locked until the last reference to it is released, which is up
+ * to the filters downstream and can be after a flush, or after the decoder which made the frame is gone. Only
+ * frames flagged LAV_FRAME_FLAG_DIRECT_DETACHED are delivered this way, their buffers hold on to everything
+ * they need for that and are not used by the decoder anymore.
+ *
+ * The code of the sample is in this module, unlike that of the samples of an allocator downstream. A sample
+ * which is released after the filter is gone would run into nothing if the host has unloaded the module by
+ * then, and hosts which load filters by their file name do not ask before they do that. So the module stays
+ * loaded for the rest of the process once a sample like this was handed out.
+ */
+static void PinModuleForOwnBufferSamples()
+{
+    static volatile LONG s_bPinned = 0;
+    if (InterlockedCompareExchange(&s_bPinned, 1, 0) == 0)
+    {
+        HMODULE hModule = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           (LPCWSTR)&PinModuleForOwnBufferSamples, &hModule);
+    }
+}
+
+class CLAVOwnBufferSample : public IMediaSample2
+{
+  public:
+    CLAVOwnBufferSample(IMediaSample *pInner, LAVFrame *pFrame, BYTE *pData, long size)
+        : m_pInner(pInner), m_Frame(*pFrame), m_pData(pData), m_Size(size)
+    {
+        PinModuleForOwnBufferSamples();
+
+        m_pInner->AddRef();
+        m_pInner->QueryInterface(IID_IMediaSample2, (void **)&m_pInner2);
+        // the buffers of the frame belong to the sample now, the side data stays with the frame
+        m_Frame.side_data = nullptr;
+        m_Frame.side_data_count = 0;
+        pFrame->destruct = nullptr;
+        pFrame->priv_data = nullptr;
+        pFrame->direct = false;
+        pFrame->direct_lock = nullptr;
+        pFrame->direct_unlock = nullptr;
+        memset(pFrame->data, 0, sizeof(pFrame->data));
+    }
+
+    STDMETHODIMP QueryInterface(REFIID riid, void **ppv)
+    {
+        if (riid == IID_IUnknown || riid == IID_IMediaSample || (riid == IID_IMediaSample2 && m_pInner2))
+        {
+            *ppv = static_cast<IMediaSample2 *>(this);
+            AddRef();
+            return S_OK;
+        }
+        return m_pInner->QueryInterface(riid, ppv);
+    }
+    STDMETHODIMP_(ULONG) AddRef() { return InterlockedIncrement(&m_cRef); }
+    STDMETHODIMP_(ULONG) Release()
+    {
+        LONG ref = InterlockedDecrement(&m_cRef);
+        if (ref == 0)
+        {
+            m_Frame.direct_unlock(&m_Frame);
+            FreeLAVFrameBuffers(&m_Frame);
+            SafeRelease(&m_pInner2);
+            SafeRelease(&m_pInner);
+            delete this;
+        }
+        return ref;
+    }
+
+    STDMETHODIMP GetPointer(BYTE **ppBuffer)
+    {
+        *ppBuffer = m_pData;
+        return S_OK;
+    }
+    STDMETHODIMP_(long) GetSize() { return m_Size; }
+    STDMETHODIMP_(long) GetActualDataLength() { return m_Size; }
+    STDMETHODIMP SetActualDataLength(long len) { return len <= m_Size ? S_OK : VFW_E_BUFFER_OVERFLOW; }
+
+    STDMETHODIMP GetTime(REFERENCE_TIME *a, REFERENCE_TIME *b) { return m_pInner->GetTime(a, b); }
+    STDMETHODIMP SetTime(REFERENCE_TIME *a, REFERENCE_TIME *b) { return m_pInner->SetTime(a, b); }
+    STDMETHODIMP IsSyncPoint() { return m_pInner->IsSyncPoint(); }
+    STDMETHODIMP SetSyncPoint(BOOL b) { return m_pInner->SetSyncPoint(b); }
+    STDMETHODIMP IsPreroll() { return m_pInner->IsPreroll(); }
+    STDMETHODIMP SetPreroll(BOOL b) { return m_pInner->SetPreroll(b); }
+    STDMETHODIMP GetMediaType(AM_MEDIA_TYPE **pp) { return m_pInner->GetMediaType(pp); }
+    STDMETHODIMP SetMediaType(AM_MEDIA_TYPE *p) { return m_pInner->SetMediaType(p); }
+    STDMETHODIMP IsDiscontinuity() { return m_pInner->IsDiscontinuity(); }
+    STDMETHODIMP SetDiscontinuity(BOOL b) { return m_pInner->SetDiscontinuity(b); }
+    STDMETHODIMP GetMediaTime(LONGLONG *a, LONGLONG *b) { return m_pInner->GetMediaTime(a, b); }
+    STDMETHODIMP SetMediaTime(LONGLONG *a, LONGLONG *b) { return m_pInner->SetMediaTime(a, b); }
+
+    STDMETHODIMP GetProperties(DWORD cb, BYTE *pb)
+    {
+        HRESULT hr = m_pInner2->GetProperties(cb, pb);
+        if (SUCCEEDED(hr) && cb >= sizeof(AM_SAMPLE2_PROPERTIES))
+        {
+            AM_SAMPLE2_PROPERTIES *props = (AM_SAMPLE2_PROPERTIES *)pb;
+            props->pbBuffer = m_pData;
+            props->cbBuffer = m_Size;
+            props->lActual = m_Size;
+        }
+        return hr;
+    }
+    STDMETHODIMP SetProperties(DWORD cb, const BYTE *pb)
+    {
+        // everything but the buffer
+        AM_SAMPLE2_PROPERTIES props{};
+        memcpy(&props, pb, min((size_t)cb, sizeof(props)));
+        if (cb >= sizeof(AM_SAMPLE2_PROPERTIES))
+        {
+            BYTE *pInnerData = nullptr;
+            m_pInner->GetPointer(&pInnerData);
+            props.pbBuffer = pInnerData;
+            props.cbBuffer = m_pInner->GetSize();
+            props.lActual = m_pInner->GetActualDataLength();
+        }
+        return m_pInner2->SetProperties(cb, (const BYTE *)&props);
+    }
+
+  private:
+    LONG m_cRef = 1;
+    IMediaSample *m_pInner = nullptr;
+    IMediaSample2 *m_pInner2 = nullptr;
+    LAVFrame m_Frame;
+    BYTE *m_pData = nullptr;
+    long m_Size = 0;
+};
+
 HRESULT CLAVVideo::DeDirectFrame(LAVFrame *pFrame, bool bDisableDirectMode)
 {
     if (!pFrame->direct)
@@ -2263,7 +2410,41 @@ HRESULT CLAVVideo::DeliverToRenderer(LAVFrame *pFrame)
             DeDirectFrame(pFrame, true);
         }
 
-        if (pFrame->direct)
+        // Hand out the buffer of the frame itself, if it is exactly the image the output expects
+        bool bOwnBuffer = false;
+        if (m_settings.HWAccelZeroCopyOutput && pFrame->direct && (pFrame->flags & LAV_FRAME_FLAG_DIRECT_DETACHED) &&
+            !(pFrame->flags & LAV_FRAME_FLAG_MVC) && m_PixFmtConverter.IsDirectPlaneCopy() &&
+            !(m_SubtitleConsumer && m_SubtitleConsumer->HasProvider()))
+        {
+            LAVDirectBuffer buffer{};
+            if (pFrame->direct_lock(pFrame, &buffer))
+            {
+                // one image without any padding: the luma plane, directly followed by the chroma plane
+                const ptrdiff_t planeHeight = abs(pBIH->biHeight);
+                const ptrdiff_t strideBytes = (ptrdiff_t)pBIH->biWidth * m_PixFmtConverter.GetOutputCodedBytes();
+                if (buffer.stride[0] == strideBytes && buffer.stride[1] == strideBytes &&
+                    buffer.data[1] == buffer.data[0] + strideBytes * planeHeight && height <= planeHeight &&
+                    (ptrdiff_t)buffer.Height >= planeHeight)
+                {
+                    IMediaSample *pOwnSample =
+                        new (std::nothrow) CLAVOwnBufferSample(pSampleOut, pFrame, buffer.data[0], required);
+                    if (pOwnSample)
+                    {
+                        pSampleOut->Release();
+                        pSampleOut = pOwnSample;
+                        bOwnBuffer = true;
+                    }
+                }
+
+                // not delivered this way, copied below
+                if (!bOwnBuffer)
+                    pFrame->direct_unlock(pFrame);
+            }
+        }
+
+        if (bOwnBuffer)
+            ; // nothing to copy
+        else if (pFrame->direct)
             m_PixFmtConverter.ConvertDirect(pFrame, pDataOut, width, height, pBIH->biWidth, abs(pBIH->biHeight));
         else
             m_PixFmtConverter.Convert(pFrame->data, pFrame->stride, pDataOut, width, height, pBIH->biWidth,
@@ -2742,6 +2923,28 @@ STDMETHODIMP CLAVVideo::SetHWAccelDeintHQ(BOOL bHQ)
 STDMETHODIMP_(BOOL) CLAVVideo::GetHWAccelDeintHQ()
 {
     return m_settings.HWAccelCUVIDXVA;
+}
+
+STDMETHODIMP CLAVVideo::SetHWAccelGPUConvert8Bit(BOOL bEnabled)
+{
+    m_settings.HWAccelGPUConvert8Bit = bEnabled;
+    return SaveSettings();
+}
+
+STDMETHODIMP_(BOOL) CLAVVideo::GetHWAccelGPUConvert8Bit()
+{
+    return m_settings.HWAccelGPUConvert8Bit;
+}
+
+STDMETHODIMP CLAVVideo::SetHWAccelZeroCopyOutput(BOOL bEnabled)
+{
+    m_settings.HWAccelZeroCopyOutput = bEnabled;
+    return SaveSettings();
+}
+
+STDMETHODIMP_(BOOL) CLAVVideo::GetHWAccelZeroCopyOutput()
+{
+    return m_settings.HWAccelZeroCopyOutput;
 }
 
 STDMETHODIMP CLAVVideo::SetSWDeintMode(LAVSWDeintModes deintMode)

@@ -149,6 +149,12 @@ class __declspec(uuid("EE30215D-164F-4A92-A4EB-9D4C13390F9F")) CLAVVideo
 
     STDMETHODIMP SetEnableCCOutputPin(BOOL bEnabled);
 
+    STDMETHODIMP SetHWAccelGPUConvert8Bit(BOOL bEnabled);
+    STDMETHODIMP_(BOOL) GetHWAccelGPUConvert8Bit();
+
+    STDMETHODIMP SetHWAccelZeroCopyOutput(BOOL bEnabled);
+    STDMETHODIMP_(BOOL) GetHWAccelZeroCopyOutput();
+
     // ILAVVideoStatus
     STDMETHODIMP_(const WCHAR *) GetActiveDecoderName() { return m_Decoder.GetDecoderName(); }
     STDMETHODIMP GetHWAccelActiveDevice(BSTR *pstrDeviceName);
@@ -348,6 +354,8 @@ class __declspec(uuid("EE30215D-164F-4A92-A4EB-9D4C13390F9F")) CLAVVideo
         BOOL bHWFormats[HWCodec_NB];
         DWORD HWAccelResFlags;
         BOOL HWAccelCUVIDXVA;
+        BOOL HWAccelGPUConvert8Bit;
+        BOOL HWAccelZeroCopyOutput;
         DWORD HWDeintMode;
         DWORD HWDeintOutput;
         DWORD DeintFieldOrder;

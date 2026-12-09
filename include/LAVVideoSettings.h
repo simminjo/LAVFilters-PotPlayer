@@ -406,6 +406,19 @@ interface __declspec(uuid("FA40D6E9-4D38-4761-ADD2-71A9EC5FD32F")) ILAVVideoSett
 
     //  Enable the creation of the Closed Caption output pin
     STDMETHOD(SetEnableCCOutputPin)(BOOL bEnabled) = 0;
+
+    // Convert video with more than 8 bits to 8-bit NV12 on the GPU, before it is copied back to system memory.
+    // This is faster than reading back all the bits, but the output is always 8-bit and it is not dithered.
+    // Only used by the copy-back decoders which support it, and only if the GPU can do the conversion.
+    STDMETHOD(SetHWAccelGPUConvert8Bit)(BOOL bEnabled) = 0;
+    STDMETHOD_(BOOL, GetHWAccelGPUConvert8Bit)() = 0;
+
+    // Hand the buffers of the copy-back decoders to the next filter as they are, instead of copying them into
+    // the buffers of its allocator. Only done for frames which need no conversion and have the exact layout the
+    // output expects, all others are copied as usual. The samples delivered this way do not come from the
+    // allocator of the connection, which not every filter can deal with.
+    STDMETHOD(SetHWAccelZeroCopyOutput)(BOOL bEnabled) = 0;
+    STDMETHOD_(BOOL, GetHWAccelZeroCopyOutput)() = 0;
 };
 
 // LAV Video status interface

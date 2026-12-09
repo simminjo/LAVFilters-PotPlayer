@@ -151,6 +151,8 @@ typedef struct LAVFrame
 #define LAV_FRAME_FLAG_REDRAW 0x00000008
 #define LAV_FRAME_FLAG_DXVA_NOADDREF 0x00000010
 #define LAV_FRAME_FLAG_MVC 0x00000020
+/// The buffer of a direct frame is not needed by the decoder and can stay locked after the frame was delivered
+#define LAV_FRAME_FLAG_DIRECT_DETACHED 0x00000040
 
     LAVFrameSideData *side_data;
     int side_data_count;
