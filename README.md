@@ -1,3 +1,36 @@
+LAV Filters - PotPlayer fork
+=============================
+
+This is an unofficial fork of [LAV Filters](https://github.com/Nevcairiel/LAVFilters) 0.83. It changes the
+copy-back modes of LAV Video (D3D11 and DXVA2 copy-back) to use less CPU with high resolution video, and it was
+made for and tested with PotPlayer on one system: a GeForce GTX 1650 with an older quad-thread CPU, playing
+3840x2160 60 fps 12-bit HEVC. It is not affiliated with or supported by the LAV Filters project. Problems with
+this fork should not be reported there.
+
+What is different from LAV Filters 0.83:
+
+- **D3D11 copy-back**: the copy from the GPU is started when a frame enters the display queue, so it has
+  finished when the frame is delivered. Hardware deinterlacing with the video processor of the GPU.
+- **DXVA2 copy-back**: hardware deinterlacing, and a worker which locks the surfaces of queued frames ahead
+  of time. HEVC 4:2:0 12-bit on NVIDIA GPUs (needs the FFmpeg patch in `patches/ffmpeg`).
+- **"10/12-bit to 8-bit on the GPU"** (option, off by default): for players which take 8-bit video from the
+  decoder, the conversion is done on the GPU before the frame is read back, so only half as much data is
+  copied. With D3D11 a pixel shader does it, with the same result as the software conversion and blue noise
+  dithering which follows the "Dithering Mode" setting. Leave it off if the renderer can use more than 8 bits.
+- **"Zero-copy output"** (option, off by default): frames read back from the GPU are handed to the next filter
+  as they are, instead of being copied into its buffers. Not every player can deal with this. Turn it off if
+  the video is corrupted, freezes, or the player crashes.
+- Software prefetching in the copy loops on CPUs without AVX2.
+- CUVID and QuickSync are no longer offered in the list of hardware decoders.
+
+With all of this, the CPU usage of PotPlayer playing the test file went from 20.6% to about 14% on the test
+system. All measurements, and what was and was not tested, are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+
+Known limitations: only the 64-bit build was built and tested. Only tested on the one NVIDIA GPU. The new
+options only apply to the copy-back modes.
+
+The original readme follows.
+
 LAV Filters - ffmpeg based DirectShow Splitter and Decoders
 =============================
 

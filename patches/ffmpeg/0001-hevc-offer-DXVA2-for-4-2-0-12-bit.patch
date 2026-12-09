@@ -1,0 +1,17 @@
+diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
+index 4bfef14b4b..be71505c7f 100644
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -745,6 +745,12 @@ static enum AVPixelFormat get_format(HEVCContext *s, const HEVCSPS *sps)
+         av_fallthrough;
+     case AV_PIX_FMT_YUV420P12:
+     case AV_PIX_FMT_YUV444P12:
++#if CONFIG_HEVC_DXVA2_HWACCEL
++        /* DXVA2 has no RExt picture parameters, but NVIDIA's Main12 decoder accepts the
++         * Main/Main10 ones (see FF_DXVA2_WORKAROUND_NVIDIA_HEVC_420P12), so offer it for 4:2:0 12-bit */
++        if (sps->pix_fmt == AV_PIX_FMT_YUV420P12)
++            *fmt++ = AV_PIX_FMT_DXVA2_VLD;
++#endif
+ #if CONFIG_HEVC_D3D11VA_HWACCEL
+         *fmt++ = AV_PIX_FMT_D3D11VA_VLD;
+         *fmt++ = AV_PIX_FMT_D3D11;
