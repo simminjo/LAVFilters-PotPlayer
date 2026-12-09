@@ -92,7 +92,7 @@ Using it
 By default, the splitter will register for all media formats that have been
 tested and found working at least partially.
 This currently includes (but is not limited to)
-	MKV/WebM, AVI, MP4/MOV, TS/M2TS/MPG, FLV, OGG, BluRay (.bdmv and .mpls)
+	MKV/WebM, AVI, MP4/MOV, TS/M2TS/MPG, FLV, OGG
 
 However, some other splitters register in a "bad" way and force all players
 to use them. The Haali Media Splitter is one of those, and to give priority
@@ -183,16 +183,6 @@ Example: (advanced ruleset for files with multiple audio and subtitle-tracks)
 Example: (text match)
 - `*:eng@Forced`
   - On any audio, select english subtitle streams with "Forced" in the stream title.
-
-Blu-ray Support
------------------------------
-To play a BluRay, simply open the index.bdmv file in the BDMV folder on the BluRay disc.
-LAV Splitter will then automatically detect the longest track on the disc (usually the main movie),
-and start playing.
-Alternatively, you can also open a playlist file (*.mpls, located in BDMV/PLAYLIST), and LAV Splitter
-will then play that specific title.
-
-In future versions, you'll be able to choose the title from within the player, as well.
 
 Compiling
 -----------------------------
