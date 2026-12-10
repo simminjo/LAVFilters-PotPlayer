@@ -38,6 +38,7 @@ What is different from LAV Filters 0.83:
   accepted for native mode. LAV Filters 0.83 falls back to copy-back there.
 - Software prefetching in the copy loops on CPUs without AVX2.
 - CUVID and QuickSync are no longer offered in the list of hardware decoders.
+- The changes made in LAV Filters after 0.83 are included, except for its updates of FFmpeg and libbluray.
 
 Where it started: on the test system, with D3D11 as the hardware decoder, the 4K 60 fps 12-bit test file played
 at less than 20 frames per second in PotPlayer: according to the playback information of the player, hardware
@@ -86,6 +87,7 @@ LAV Filters 0.83과 다른 점:
   LAV Filters 0.83은 이 경우 copy-back으로 내려갑니다.
 - AVX2가 없는 CPU에서 복사 루프에 소프트웨어 프리페치를 씁니다.
 - 하드웨어 디코더 목록에서 CUVID와 QuickSync를 뺐습니다.
+- LAV Filters가 0.83 이후에 넣은 변경을 포함합니다. FFmpeg와 libbluray 갱신은 제외했습니다.
 
 시작한 계기: 테스트 PC(GTX 1650)에서 하드웨어 디코더를 D3D11로 두면 4K 60fps 12-bit 테스트 영상이 팟플레이어에서
 20fps도 나오지 않았습니다. 팟플레이어의 재생 정보로 보면 하드웨어 가속이 걸리지 않고 소프트웨어 디코딩으로

@@ -649,6 +649,17 @@ HRESULT CLAVPixFmtConverter::ConvertDirect(LAVFrame *pFrame, uint8_t *dst, int w
     LAVDirectBuffer buffer{};
     if (pFrame->direct_lock(pFrame, &buffer))
     {
+        // The direct converters load from the source with aligned instructions. A buffer which is not the size
+        // of a decoder surface (a picture read back cropped) can have any pitch, depending on the driver.
+        for (int i = 0; i < 4; i++)
+        {
+            if (buffer.data[i] && (((uintptr_t)buffer.data[i] % 16u) || (buffer.stride[i] % 16)))
+            {
+                pFrame->direct_unlock(pFrame);
+                return S_FALSE;
+            }
+        }
+
         uint8_t *dstArray[4] = {0};
         ptrdiff_t dstStrideArray[4] = {0};
         ptrdiff_t byteStride = dstStride * lav_pixfmt_desc[m_OutputPixFmt].codedbytes;

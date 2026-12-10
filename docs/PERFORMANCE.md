@@ -258,9 +258,20 @@ On this GPU the video processor does not deinterlace 10-bit surfaces. Such strea
   The sink of the bench is not a filter of PotPlayer, so this shows that nothing else changed, not that the
   option works; that was checked in PotPlayer, see above.
 
+- Filters downstream holding on to many samples (zero-copy output with GPU conversion, the sink keeping 12 and
+  all 26 samples of its allocator): the output stays the same as without. Before, the conversion on the GPU
+  was given up for the rest of the stream once the pool of the decoder ran out, which changed 18 of 26 frames
+  with D3D11 and 2 of 26 with DXVA2 copy-back.
+- After the changes of LAV Filters made since 0.83 were merged: software decoding of H.264 and MPEG-2, with and
+  without YADIF, against the released 0.83-1 build: equal.
+
 ## What was not tested
 
 - GPUs of other vendors, and other NVIDIA generations.
+- Video with a width which is not a multiple of 16, for which the buffers read back can have a pitch the fast
+  copy functions cannot work with. Such buffers are copied first now; no such file was at hand to run this.
+- What LAV Filters added after 0.83 (10-bit 4:2:2 software deinterlacing, v210 and rawvideo field order,
+  HLS/DASH): only that nothing else changed was checked.
 - The "PotPlayer: D3D11 native" option: CPU and GPU usage, seeking and switching files many times, interlaced
   video (the renderer deinterlaces in native mode, not the decoder), renderers of PotPlayer other than its
   Direct3D 11 renderer, and other versions of PotPlayer than the one on the test system.

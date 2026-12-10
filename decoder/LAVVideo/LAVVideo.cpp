@@ -1899,7 +1899,13 @@ class CLAVOwnBufferSample : public IMediaSample2
             AddRef();
             return S_OK;
         }
-        return m_pInner->QueryInterface(riid, ppv);
+        // Anything else would be an interface of the sample of the allocator, which does not hold the image.
+        // Side data is the exception, it is attached to that sample and has nothing to do with the buffer.
+        if (riid == __uuidof(IMediaSideData))
+            return m_pInner->QueryInterface(riid, ppv);
+        if (ppv)
+            *ppv = nullptr;
+        return E_NOINTERFACE;
     }
     STDMETHODIMP_(ULONG) AddRef() { return InterlockedIncrement(&m_cRef); }
     STDMETHODIMP_(ULONG) Release()
@@ -1999,7 +2005,9 @@ HRESULT CLAVVideo::DeDirectFrame(LAVFrame *pFrame, bool bDisableDirectMode)
     LAVDirectBuffer buffer;
     if (tmpFrame.direct_lock(&tmpFrame, &buffer))
     {
-        HRESULT hr = AllocLAVFrameBuffers(pFrame, buffer.stride[0] / desc.codedbytes);
+        // the copy keeps the stride of the source, unless that is not aligned: the converters need it to be
+        const bool bRestride = (buffer.stride[0] % 64) != 0;
+        HRESULT hr = AllocLAVFrameBuffers(pFrame, bRestride ? 0 : buffer.stride[0] / desc.codedbytes);
         if (FAILED(hr))
         {
             tmpFrame.direct_unlock(&tmpFrame);
@@ -2008,9 +2016,23 @@ HRESULT CLAVVideo::DeDirectFrame(LAVFrame *pFrame, bool bDisableDirectMode)
         }
 
         // use slow copy, this should only be used extremely rarely
-        memcpy(pFrame->data[0], buffer.data[0], pFrame->height * buffer.stride[0]);
-        for (int i = 1; i < desc.planes; i++)
-            memcpy(pFrame->data[i], buffer.data[i], (pFrame->height / desc.planeHeight[i]) * buffer.stride[i]);
+        if (bRestride)
+        {
+            for (int i = 0; i < desc.planes; i++)
+            {
+                const ptrdiff_t rowBytes = min(buffer.stride[i], pFrame->stride[i]);
+                const int rows = pFrame->height / desc.planeHeight[i];
+                for (int line = 0; line < rows; line++)
+                    memcpy(pFrame->data[i] + line * pFrame->stride[i], buffer.data[i] + line * buffer.stride[i],
+                           rowBytes);
+            }
+        }
+        else
+        {
+            memcpy(pFrame->data[0], buffer.data[0], pFrame->height * buffer.stride[0]);
+            for (int i = 1; i < desc.planes; i++)
+                memcpy(pFrame->data[i], buffer.data[i], (pFrame->height / desc.planeHeight[i]) * buffer.stride[i]);
+        }
 
         tmpFrame.direct_unlock(&tmpFrame);
     }
@@ -2468,6 +2490,7 @@ HRESULT CLAVVideo::DeliverToRenderer(LAVFrame *pFrame)
                 const ptrdiff_t planeHeight = abs(pBIH->biHeight);
                 const ptrdiff_t strideBytes = (ptrdiff_t)pBIH->biWidth * m_PixFmtConverter.GetOutputCodedBytes();
                 if (buffer.stride[0] == strideBytes && buffer.stride[1] == strideBytes &&
+                    (ptrdiff_t)buffer.Width * m_PixFmtConverter.GetOutputCodedBytes() == strideBytes &&
                     buffer.data[1] == buffer.data[0] + strideBytes * planeHeight && height <= planeHeight &&
                     (ptrdiff_t)buffer.Height >= planeHeight)
                 {
@@ -2490,7 +2513,16 @@ HRESULT CLAVVideo::DeliverToRenderer(LAVFrame *pFrame)
         if (bOwnBuffer)
             ; // nothing to copy
         else if (pFrame->direct)
-            m_PixFmtConverter.ConvertDirect(pFrame, pDataOut, width, height, pBIH->biWidth, abs(pBIH->biHeight));
+        {
+            // S_FALSE: the buffer of the frame is not aligned for the direct converters, it is copied first
+            if (m_PixFmtConverter.ConvertDirect(pFrame, pDataOut, width, height, pBIH->biWidth,
+                                                abs(pBIH->biHeight)) == S_FALSE &&
+                SUCCEEDED(DeDirectFrame(pFrame, false)))
+            {
+                m_PixFmtConverter.Convert(pFrame->data, pFrame->stride, pDataOut, width, height, pBIH->biWidth,
+                                          abs(pBIH->biHeight));
+            }
+        }
         else
             m_PixFmtConverter.Convert(pFrame->data, pFrame->stride, pDataOut, width, height, pBIH->biWidth,
                                       abs(pBIH->biHeight));

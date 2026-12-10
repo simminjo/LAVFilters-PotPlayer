@@ -1874,8 +1874,11 @@ HRESULT CDecDXVA2::QueueDXVA2Frame(LAVFrame *pFrame)
     if (m_DisplayDelay == 0)
         return DeliverDXVA2Frame(pFrame);
 
-    // the surface is read while the frame waits in the queue
-    if (m_bDirect && !m_bNative)
+    // The surface is read while the frame waits in the queue. A surface of the converter or deinterlacer is
+    // not used by anything else. A surface of the decoder stays locked while the decoder references it for
+    // the following frames, which was only verified with NVIDIA hardware.
+    if (m_bDirect && !m_bNative &&
+        ((pFrame->flags & LAV_FRAME_FLAG_DIRECT_DETACHED) || m_dwVendorId == VEND_ID_NVIDIA))
         StartReadAhead(pFrame);
 
     LAVFrame *pQueuedFrame = m_FrameQueue[m_FrameQueuePosition];
@@ -1978,6 +1981,58 @@ static AVBufferRef *dxva2_deint_surface_alloc(void *opaque, size_t size)
     }
 
     ctx->nSurfaces++;
+    return pBuffer;
+}
+
+// A surface which is not part of a pool. It is freed when the frame using it is.
+struct DXVA2UnpooledSurface
+{
+    IDirectXVideoProcessorService *pService;
+    HMODULE hD3D9Lib;
+    HMODULE hDXVA2Lib;
+};
+
+static void dxva2_unpooled_surface_free(void *opaque, uint8_t *data)
+{
+    DXVA2UnpooledSurface *ctx = (DXVA2UnpooledSurface *)opaque;
+    ((IDirect3DSurface9 *)data)->Release();
+    SafeRelease(&ctx->pService);
+
+    // nothing of the device is used past this point
+    if (ctx->hDXVA2Lib)
+        FreeLibrary(ctx->hDXVA2Lib);
+    if (ctx->hD3D9Lib)
+        FreeLibrary(ctx->hD3D9Lib);
+    delete ctx;
+}
+
+static AVBufferRef *dxva2_unpooled_surface_alloc(IDirectXVideoProcessorService *pService, UINT width, UINT height,
+                                                 D3DFORMAT format)
+{
+    DXVA2UnpooledSurface *ctx = new DXVA2UnpooledSurface();
+    ctx->pService = pService;
+    ctx->pService->AddRef();
+    ctx->hD3D9Lib = LoadLibrary(L"d3d9.dll");
+    ctx->hDXVA2Lib = LoadLibrary(L"dxva2.dll");
+
+    IDirect3DSurface9 *pSurface = nullptr;
+    AVBufferRef *pBuffer = nullptr;
+    if (SUCCEEDED(pService->CreateSurface(width, height, 0, format, D3DPOOL_DEFAULT, 0,
+                                          DXVA2_VideoProcessorRenderTarget, &pSurface, nullptr)))
+        pBuffer =
+            av_buffer_create((uint8_t *)pSurface, sizeof(IDirect3DSurface9 *), dxva2_unpooled_surface_free, ctx, 0);
+
+    if (pBuffer == nullptr)
+    {
+        SafeRelease(&pSurface);
+        SafeRelease(&ctx->pService);
+        if (ctx->hDXVA2Lib)
+            FreeLibrary(ctx->hDXVA2Lib);
+        if (ctx->hD3D9Lib)
+            FreeLibrary(ctx->hD3D9Lib);
+        delete ctx;
+    }
+
     return pBuffer;
 }
 
@@ -2558,6 +2613,12 @@ HRESULT CDecDXVA2::ConvertFrame(LAVFrame *pFrame)
     }
 
     AVBufferRef *pBuffer = av_buffer_pool_get(m_pConvertSurfacePool);
+
+    // The pool is exhausted when filters downstream hold on to many frames (zero-copy output). The frame gets a
+    // surface of its own then, the number of which is bound by the samples the allocator downstream hands out.
+    if (pBuffer == nullptr)
+        pBuffer = dxva2_unpooled_surface_alloc(m_pConvertService, outputWidth, outputHeight, (D3DFORMAT)FOURCC_NV12);
+
     if (pBuffer == nullptr)
     {
         m_bConvertFailed = TRUE;
@@ -2671,12 +2732,27 @@ __forceinline bool CDecDXVA2::CopyFrame(LAVFrame *pFrame)
     D3DSURFACE_DESC surfaceDesc;
     pSurface->GetDesc(&surfaceDesc);
 
+    // A frame which was read ahead has its surface locked already, or is about to. It is unlocked when the
+    // frame is freed.
+    const bool bReadAhead = (pFrame->destruct == dxva2_readahead_frame_free);
+
     D3DLOCKED_RECT LockedRect;
-    hr = pSurface->LockRect(&LockedRect, nullptr, D3DLOCK_READONLY);
-    if (FAILED(hr))
+    if (bReadAhead)
     {
-        DbgLog((LOG_TRACE, 10, L"pSurface->LockRect failed (hr: %X)", hr));
-        return false;
+        LAVDirectBuffer buffer;
+        if (!dxva2_readahead_lock(pFrame, &buffer))
+            return false;
+        LockedRect.pBits = buffer.data[0];
+        LockedRect.Pitch = (INT)buffer.stride[0];
+    }
+    else
+    {
+        hr = pSurface->LockRect(&LockedRect, nullptr, D3DLOCK_READONLY);
+        if (FAILED(hr))
+        {
+            DbgLog((LOG_TRACE, 10, L"pSurface->LockRect failed (hr: %X)", hr));
+            return false;
+        }
     }
 
     // Store AVFrame-based buffers, and reset pFrame
@@ -2692,7 +2768,8 @@ __forceinline bool CDecDXVA2::CopyFrame(LAVFrame *pFrame)
     hr = AllocLAVFrameBuffers(pFrame, (pFrame->format == LAVPixFmt_P016) ? (LockedRect.Pitch >> 1) : LockedRect.Pitch);
     if (FAILED(hr))
     {
-        pSurface->UnlockRect();
+        if (!bReadAhead)
+            pSurface->UnlockRect();
         *pFrame = tmpFrame;
         return false;
     }
@@ -2703,7 +2780,8 @@ __forceinline bool CDecDXVA2::CopyFrame(LAVFrame *pFrame)
     const ptrdiff_t src_pitch[4] = {LockedRect.Pitch, LockedRect.Pitch, 0, 0};
     av_image_copy_uc_from(pFrame->data, pFrame->stride, src, src_pitch, (pFrame->format == LAVPixFmt_P016) ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12, pFrame->width, pFrame->height);
 
-    pSurface->UnlockRect();
+    if (!bReadAhead)
+        pSurface->UnlockRect();
 
     // Free AVFrame based buffers, now that we're done
     FreeLAVFrameBuffers(&tmpFrame);

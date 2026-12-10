@@ -433,6 +433,12 @@ STDMETHODIMP CDecD3D11::PostConnect(IPin *pPin)
     // free the decoder to force a re-init down the line
     SafeRelease(&m_pDecoder);
 
+    // nothing made with the old device may be used with the new one
+    FlushDisplayQueue(FALSE);
+    DestroyDeinterlacer();
+    DestroyShaderConverter();
+    ReleaseStagingPool();
+
     // and the old device
     av_buffer_unref(&m_pDevCtx);
 
@@ -1586,7 +1592,7 @@ static AVBufferRef *d3d11_staging_texture_alloc(void *opaque, size_t size)
     AVD3D11VADeviceContext *pDeviceContext =
         (AVD3D11VADeviceContext *)((AVHWDeviceContext *)ctx->pDeviceCtx->data)->hwctx;
 
-    // bound the memory used; when exhausted, the caller falls back to a synchronous read-back
+    // bound the memory kept by the pool; when exhausted, the caller creates a texture of its own
     if (ctx->nTextures >= D3D11_STAGING_POOL_MAX)
         return nullptr;
 
@@ -1620,6 +1626,69 @@ static void d3d11_staging_pool_free(void *opaque)
     if (ctx->hDXGILib)
         FreeLibrary(ctx->hDXGILib);
     delete ctx;
+}
+
+// A staging texture which is not part of the pool. It is freed when the frame using it is.
+struct D3D11UnpooledTexture
+{
+    AVBufferRef *pDeviceCtx;
+    HMODULE hD3D11Lib;
+    HMODULE hDXGILib;
+};
+
+static void d3d11_unpooled_texture_free(void *opaque, uint8_t *data)
+{
+    D3D11UnpooledTexture *ctx = (D3D11UnpooledTexture *)opaque;
+    ((ID3D11Texture2D *)data)->Release();
+    av_buffer_unref(&ctx->pDeviceCtx);
+
+    // nothing of the device is used past this point
+    if (ctx->hD3D11Lib)
+        FreeLibrary(ctx->hD3D11Lib);
+    if (ctx->hDXGILib)
+        FreeLibrary(ctx->hDXGILib);
+    delete ctx;
+}
+
+static AVBufferRef *d3d11_unpooled_texture_alloc(AVBufferRef *pDevCtx, const D3D11_TEXTURE2D_DESC &videoTexDesc)
+{
+    AVD3D11VADeviceContext *pDeviceContext = (AVD3D11VADeviceContext *)((AVHWDeviceContext *)pDevCtx->data)->hwctx;
+
+    D3D11_TEXTURE2D_DESC desc = videoTexDesc;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+
+    D3D11UnpooledTexture *ctx = new D3D11UnpooledTexture();
+    ctx->pDeviceCtx = av_buffer_ref(pDevCtx);
+    if (ctx->pDeviceCtx == nullptr)
+    {
+        delete ctx;
+        return nullptr;
+    }
+    ctx->hD3D11Lib = LoadLibrary(L"d3d11.dll");
+    ctx->hDXGILib = LoadLibrary(L"dxgi.dll");
+
+    ID3D11Texture2D *pTexture = nullptr;
+    AVBufferRef *pBuffer = nullptr;
+    if (SUCCEEDED(pDeviceContext->device->CreateTexture2D(&desc, nullptr, &pTexture)))
+        pBuffer = av_buffer_create((uint8_t *)pTexture, sizeof(ID3D11Texture2D *), d3d11_unpooled_texture_free, ctx, 0);
+
+    if (pBuffer == nullptr)
+    {
+        SafeRelease(&pTexture);
+        av_buffer_unref(&ctx->pDeviceCtx);
+        if (ctx->hD3D11Lib)
+            FreeLibrary(ctx->hD3D11Lib);
+        if (ctx->hDXGILib)
+            FreeLibrary(ctx->hDXGILib);
+        delete ctx;
+    }
+
+    return pBuffer;
 }
 
 void CDecD3D11::ReleaseStagingPool()
@@ -1669,6 +1738,13 @@ HRESULT CDecD3D11::AcquireStagingTexture(const D3D11_TEXTURE2D_DESC &videoTexDes
     }
 
     *ppBuffer = av_buffer_pool_get(m_pStagingPool);
+
+    // The pool is exhausted when filters downstream hold on to many frames (zero-copy output). This is not a
+    // reason to fail: the frame gets a texture of its own then, the number of which is bound by the number of
+    // samples the allocator downstream hands out.
+    if (*ppBuffer == nullptr)
+        *ppBuffer = d3d11_unpooled_texture_alloc(m_pDevCtx, videoTexDesc);
+
     return *ppBuffer ? S_OK : E_OUTOFMEMORY;
 }
 

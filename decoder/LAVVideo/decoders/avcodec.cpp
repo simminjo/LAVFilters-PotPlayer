@@ -1262,6 +1262,9 @@ send_packet:
         if (bEndOfSequence)
             pOutFrame->flags |= LAV_FRAME_FLAG_END_OF_SEQUENCE;
 
+        // HandleDXVA2Frame takes the frame over: it may change its format, or deliver and free it
+        const bool bHWFrame = (pOutFrame->format == LAVPixFmt_DXVA2 || pOutFrame->format == LAVPixFmt_D3D11);
+
         if (pOutFrame->format == LAVPixFmt_DXVA2)
         {
             pOutFrame->data[0] = m_pFrame->data[4];
@@ -1279,7 +1282,7 @@ send_packet:
         if (bEndOfSequence)
         {
             bEndOfSequence = FALSE;
-            if (pOutFrame->format == LAVPixFmt_DXVA2 || pOutFrame->format == LAVPixFmt_D3D11)
+            if (bHWFrame)
             {
                 HandleDXVA2Frame(m_pCallback->GetFlushFrame());
             }
