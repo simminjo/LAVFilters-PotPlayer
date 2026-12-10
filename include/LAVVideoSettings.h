@@ -419,6 +419,14 @@ interface __declspec(uuid("FA40D6E9-4D38-4761-ADD2-71A9EC5FD32F")) ILAVVideoSett
     // allocator of the connection, which not every filter can deal with.
     STDMETHOD(SetHWAccelZeroCopyOutput)(BOOL bEnabled) = 0;
     STDMETHOD_(BOOL, GetHWAccelZeroCopyOutput)() = 0;
+
+    // D3D11 with the device chosen automatically: do not connect to the video transform filter of PotPlayer.
+    // That filter takes 8-bit system memory formats only, so behind it the decoder always runs in copy-back
+    // mode, and 10/12-bit video is reduced to 8 bits. When it is refused, PotPlayer connects the decoder to its
+    // Direct3D 11 renderer, which supports native mode. What the transform filter does to the video is not
+    // applied then.
+    STDMETHOD(SetHWAccelD3D11DirectRenderer)(BOOL bEnabled) = 0;
+    STDMETHOD_(BOOL, GetHWAccelD3D11DirectRenderer)() = 0;
 };
 
 // LAV Video status interface

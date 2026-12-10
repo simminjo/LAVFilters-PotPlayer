@@ -89,6 +89,41 @@ at 16.5% in that run):
 | D3D11 copy-back, same run | 16.5% |
 | Software decoding (what happened before DXVA2 could decode 12-bit) | about 48%, not real time |
 
+### D3D11 native mode in PotPlayer (the "PotPlayer: D3D11 native, no video processing" option)
+
+How PotPlayer connects LAV Video was recorded with a build which logs the connection. PotPlayer 64-bit with
+its Direct3D 11 renderer, D3D11 as the hardware decoder, hardware device on automatic:
+
+| Filter of PotPlayer | What it accepted from LAV Video |
+|---|---|
+| "Built-in Video Codec/Transform" | NV12. P010 and P016 were refused, on its video pin and its two subtitle pins. It does not support D3D11 native mode. |
+| "Built-in Direct3D11 Video Renderer" | NV12 and P010, in D3D11 native mode. P016 was refused. |
+
+PotPlayer tries the transform filter first. LAV Video offers P010 or P016 before NV12 for 10/12-bit video, the
+transform filter refuses those and takes NV12, and the decoder is in copy-back mode with 8-bit output. This is
+what all the other tables of this document measure. If the transform filter gets no connection at all,
+PotPlayer connects LAV Video to the renderer, and that is what the option makes use of.
+
+With the option on, connection as recorded:
+
+| Content | Connected to | Format | Mode |
+|---|---|---|---|
+| 3840x2160, 60 fps, HEVC Main 10 | Direct3D 11 renderer | P010 | D3D11 native |
+| 4K60 12-bit (HEVC Main 12) | Direct3D 11 renderer | P010 | D3D11 native |
+| 3840x2160, 30 fps, H.264, 8-bit | Direct3D 11 renderer | NV12 | D3D11 native |
+
+The picture was correct with all three. The video processing of PotPlayer was not applied, as expected: it is
+done by the transform filter. The CPU and GPU usage in this mode was not measured yet.
+
+Two things had to be fixed for this to work:
+
+- 12-bit HEVC: the GPU of the test system decodes it into P010 surfaces, and the renderer takes P010 but not
+  P016. LAV Video expected P016 surfaces at that point and gave up native mode because the connection was
+  P010. It now checks which format the surfaces are going to have.
+- Zero-copy output with the Direct3D 11 renderer of PotPlayer connected directly, in copy-back mode: the
+  renderer showed earlier frames in between, it does not read samples which are not from its own allocator.
+  Zero-copy output is not used with this renderer anymore.
+
 ## PotPlayer, 4K60 12-bit, D3D11 copy-back
 
 | Configuration | CPU usage of the player |
@@ -216,9 +251,19 @@ On this GPU the video processor does not deinterlace 10-bit surfaces. Such strea
   With software decoding of MPEG-2, 2 - 3 of 3.1 million samples of a frame differed by one step between the
   32-bit and the 64-bit build of FFmpeg.
 
+- With the "PotPlayer: D3D11 native" option off and on, the output of the 64-bit and of the 32-bit build
+  against the released 0.83-1 build, frame hashes in the bench: equal in 7 configurations each (4K60 12-bit
+  with GPU conversion and zero-copy output, with conversion on the CPU, with 16-bit zero-copy output; 4K60
+  10-bit with GPU conversion and with 10-bit output; 4K 8-bit H.264; DXVA2 copy-back with GPU conversion).
+  The sink of the bench is not a filter of PotPlayer, so this shows that nothing else changed, not that the
+  option works; that was checked in PotPlayer, see above.
+
 ## What was not tested
 
 - GPUs of other vendors, and other NVIDIA generations.
+- The "PotPlayer: D3D11 native" option: CPU and GPU usage, seeking and switching files many times, interlaced
+  video (the renderer deinterlaces in native mode, not the decoder), renderers of PotPlayer other than its
+  Direct3D 11 renderer, and other versions of PotPlayer than the one on the test system.
 - The 32-bit build in a player: it was only run in the bench.
 - Players other than PotPlayer, apart from EVR in the bench.
 - CPUs with AVX2.

@@ -158,6 +158,7 @@ HRESULT CLAVVideo::LoadDefaults()
     m_settings.HWAccelCUVIDXVA = TRUE;
     m_settings.HWAccelGPUConvert8Bit = FALSE;
     m_settings.HWAccelZeroCopyOutput = FALSE;
+    m_settings.HWAccelD3D11DirectRenderer = FALSE;
 
     m_settings.HWDeintMode = HWDeintMode_Weave;
     m_settings.HWDeintOutput = DeintOutput_FramePerField;
@@ -364,6 +365,10 @@ HRESULT CLAVVideo::ReadSettings(HKEY rootKey)
         bFlag = regHW.ReadBOOL(L"HWAccelZeroCopyOutput", hr);
         if (SUCCEEDED(hr))
             m_settings.HWAccelZeroCopyOutput = bFlag;
+
+        bFlag = regHW.ReadBOOL(L"HWAccelD3D11DirectRenderer", hr);
+        if (SUCCEEDED(hr))
+            m_settings.HWAccelD3D11DirectRenderer = bFlag;
     }
 
     return S_OK;
@@ -431,6 +436,7 @@ HRESULT CLAVVideo::SaveSettings()
         regHW.WriteBOOL(L"HWAccelCUVIDXVA", m_settings.HWAccelCUVIDXVA);
         regHW.WriteBOOL(L"HWAccelGPUConvert8Bit", m_settings.HWAccelGPUConvert8Bit);
         regHW.WriteBOOL(L"HWAccelZeroCopyOutput", m_settings.HWAccelZeroCopyOutput);
+        regHW.WriteBOOL(L"HWAccelD3D11DirectRenderer", m_settings.HWAccelD3D11DirectRenderer);
 
         reg.WriteDWORD(L"SWDeintMode", m_settings.SWDeintMode);
         reg.WriteDWORD(L"SWDeintOutput", m_settings.SWDeintOutput);
@@ -1030,6 +1036,14 @@ HRESULT CLAVVideo::NewSegment(REFERENCE_TIME tStart, REFERENCE_TIME tStop, doubl
     return __super::NewSegment(tStart, tStop, dRate);
 }
 
+// Filters of PotPlayer the output can end up connected to
+// "Built-in Video Codec/Transform": 8-bit system memory formats only, no native mode
+static const GUID CLSID_PotPlayerVideoTransform = {
+    0x1466E668, 0x190B, 0x4F7B, {0x93, 0x5E, 0x56, 0x6C, 0xD6, 0xF7, 0xF7, 0x7C}};
+// "Built-in Direct3D11 Video Renderer": supports D3D11 native mode, takes P010 but not P016
+static const GUID CLSID_PotPlayerD3D11Renderer = {
+    0xC8935E75, 0x324E, 0x438E, {0xA7, 0x89, 0x54, 0x48, 0x40, 0x3D, 0x0B, 0x75}};
+
 HRESULT CLAVVideo::CheckConnect(PIN_DIRECTION dir, IPin *pPin)
 {
     if (dir == PINDIR_INPUT)
@@ -1059,6 +1073,19 @@ HRESULT CLAVVideo::CheckConnect(PIN_DIRECTION dir, IPin *pPin)
         // Don't allow connection to the AVI Decompressor, it doesn't support a variety of our output formats properly
         if (guidFilter == CLSID_AVIDec)
             return VFW_E_TYPE_NOT_ACCEPTED;
+
+        // The transform filter of PotPlayer keeps the D3D11 decoder in copy-back mode and at 8 bits. When it is
+        // refused, PotPlayer connects its Direct3D 11 renderer instead, which the decoder can run natively with.
+        if (guidFilter == CLSID_PotPlayerVideoTransform && m_settings.HWAccelD3D11DirectRenderer &&
+            m_settings.HWAccelDeviceD3D11 == LAVHWACCEL_DEVICE_DEFAULT)
+        {
+            const WCHAR *decoderName = m_Decoder.GetDecoderName();
+            if (decoderName && wcsncmp(decoderName, L"d3d11", 5) == 0)
+            {
+                DbgLog((LOG_TRACE, 10, L"::CheckConnect(): Refusing the video transform of PotPlayer for D3D11"));
+                return VFW_E_TYPE_NOT_ACCEPTED;
+            }
+        }
     }
     return __super::CheckConnect(dir, pPin);
 }
@@ -1105,6 +1132,19 @@ HRESULT CLAVVideo::CompleteConnect(PIN_DIRECTION dir, IPin *pReceivePin)
                                     guid == CLSID_VideoMixingRenderer);
                 }
                 SafeRelease(&pFilter);
+            }
+        }
+
+        // the Direct3D 11 renderer of PotPlayer does not read samples which are not from its allocator
+        {
+            m_bOwnBufferUnsupported = FALSE;
+            IBaseFilter *pPeerFilter = GetFilterFromPin(pReceivePin);
+            if (pPeerFilter)
+            {
+                CLSID guidPeer = GUID_NULL;
+                if (SUCCEEDED(pPeerFilter->GetClassID(&guidPeer)) && guidPeer == CLSID_PotPlayerD3D11Renderer)
+                    m_bOwnBufferUnsupported = TRUE;
+                SafeRelease(&pPeerFilter);
             }
         }
 
@@ -2412,7 +2452,8 @@ HRESULT CLAVVideo::DeliverToRenderer(LAVFrame *pFrame)
 
         // Hand out the buffer of the frame itself, if it is exactly the image the output expects
         bool bOwnBuffer = false;
-        if (m_settings.HWAccelZeroCopyOutput && pFrame->direct && (pFrame->flags & LAV_FRAME_FLAG_DIRECT_DETACHED) &&
+        if (m_settings.HWAccelZeroCopyOutput && !m_bOwnBufferUnsupported && pFrame->direct &&
+            (pFrame->flags & LAV_FRAME_FLAG_DIRECT_DETACHED) &&
             !(pFrame->flags & LAV_FRAME_FLAG_MVC) && m_PixFmtConverter.IsDirectPlaneCopy() &&
             !(m_SubtitleConsumer && m_SubtitleConsumer->HasProvider()))
         {
@@ -2945,6 +2986,17 @@ STDMETHODIMP CLAVVideo::SetHWAccelZeroCopyOutput(BOOL bEnabled)
 STDMETHODIMP_(BOOL) CLAVVideo::GetHWAccelZeroCopyOutput()
 {
     return m_settings.HWAccelZeroCopyOutput;
+}
+
+STDMETHODIMP CLAVVideo::SetHWAccelD3D11DirectRenderer(BOOL bEnabled)
+{
+    m_settings.HWAccelD3D11DirectRenderer = bEnabled;
+    return SaveSettings();
+}
+
+STDMETHODIMP_(BOOL) CLAVVideo::GetHWAccelD3D11DirectRenderer()
+{
+    return m_settings.HWAccelD3D11DirectRenderer;
 }
 
 STDMETHODIMP CLAVVideo::SetSWDeintMode(LAVSWDeintModes deintMode)

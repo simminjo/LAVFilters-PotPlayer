@@ -155,6 +155,9 @@ class __declspec(uuid("EE30215D-164F-4A92-A4EB-9D4C13390F9F")) CLAVVideo
     STDMETHODIMP SetHWAccelZeroCopyOutput(BOOL bEnabled);
     STDMETHODIMP_(BOOL) GetHWAccelZeroCopyOutput();
 
+    STDMETHODIMP SetHWAccelD3D11DirectRenderer(BOOL bEnabled);
+    STDMETHODIMP_(BOOL) GetHWAccelD3D11DirectRenderer();
+
     // ILAVVideoStatus
     STDMETHODIMP_(const WCHAR *) GetActiveDecoderName() { return m_Decoder.GetDecoderName(); }
     STDMETHODIMP GetHWAccelActiveDevice(BSTR *pstrDeviceName);
@@ -283,6 +286,9 @@ class __declspec(uuid("EE30215D-164F-4A92-A4EB-9D4C13390F9F")) CLAVVideo
 
   private:
     friend class CVideoInputPin;
+    // set while the output is connected to a filter which cannot take the zero-copy samples
+    BOOL m_bOwnBufferUnsupported = FALSE;
+
     friend class CVideoOutputPin;
     friend class CDecodeManager;
     friend class CLAVSubtitleProvider;
@@ -356,6 +362,7 @@ class __declspec(uuid("EE30215D-164F-4A92-A4EB-9D4C13390F9F")) CLAVVideo
         BOOL HWAccelCUVIDXVA;
         BOOL HWAccelGPUConvert8Bit;
         BOOL HWAccelZeroCopyOutput;
+        BOOL HWAccelD3D11DirectRenderer;
         DWORD HWDeintMode;
         DWORD HWDeintOutput;
         DWORD DeintFieldOrder;

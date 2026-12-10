@@ -511,19 +511,41 @@ STDMETHODIMP CDecD3D11::PostConnect(IPin *pPin)
         SafeRelease(&pMultithread);
     }
 
+    // The format the decoder surfaces are going to have. Some hardware decodes 12-bit video into P010 surfaces,
+    // and a renderer which takes P010 but not P016 is connected with the right format then.
+    DXGI_FORMAT nativeFormat = m_SurfaceFormat;
+    if (pD3D11DecoderConfiguration && m_SurfaceFormat == DXGI_FORMAT_P016)
+    {
+        int probeLevel = 0;
+        if (m_pAVCtx->codec_id == AV_CODEC_ID_HEVC)
+        {
+            int64_t value = 0;
+            if (av_opt_get_int(m_pAVCtx->priv_data, "rext_profile", 0, &value) >= 0)
+                probeLevel = (int)value;
+        }
+
+        GUID guidProbe = GUID_NULL;
+        if (SUCCEEDED(FindVideoServiceConversion(m_pAVCtx->codec_id, m_pAVCtx->profile, probeLevel, m_SurfaceFormat,
+                                                 &guidProbe)) &&
+            m_bP016ToP010Fallback)
+        {
+            nativeFormat = DXGI_FORMAT_P010;
+        }
+    }
+
     // check if the connection supports native mode
     if (pD3D11DecoderConfiguration)
     {
         CMediaType mt = m_pCallback->GetOutputMediaType();
-        if ((m_SurfaceFormat == DXGI_FORMAT_NV12 && mt.subtype != MEDIASUBTYPE_NV12) ||
-            (m_SurfaceFormat == DXGI_FORMAT_P010 && mt.subtype != MEDIASUBTYPE_P010) ||
-            (m_SurfaceFormat == DXGI_FORMAT_P016 && mt.subtype != MEDIASUBTYPE_P016) ||
-            (m_SurfaceFormat == DXGI_FORMAT_AYUV && mt.subtype != MEDIASUBTYPE_AYUV) ||
-            (m_SurfaceFormat == DXGI_FORMAT_Y410 && mt.subtype != MEDIASUBTYPE_Y410) ||
-            (m_SurfaceFormat == DXGI_FORMAT_Y416 && mt.subtype != MEDIASUBTYPE_Y416) ||
-            (m_SurfaceFormat == DXGI_FORMAT_YUY2 && mt.subtype != MEDIASUBTYPE_YUY2) ||
-            (m_SurfaceFormat == DXGI_FORMAT_Y210 && mt.subtype != MEDIASUBTYPE_Y210) ||
-            (m_SurfaceFormat == DXGI_FORMAT_Y216 && mt.subtype != MEDIASUBTYPE_Y216))
+        if ((nativeFormat == DXGI_FORMAT_NV12 && mt.subtype != MEDIASUBTYPE_NV12) ||
+            (nativeFormat == DXGI_FORMAT_P010 && mt.subtype != MEDIASUBTYPE_P010) ||
+            (nativeFormat == DXGI_FORMAT_P016 && mt.subtype != MEDIASUBTYPE_P016) ||
+            (nativeFormat == DXGI_FORMAT_AYUV && mt.subtype != MEDIASUBTYPE_AYUV) ||
+            (nativeFormat == DXGI_FORMAT_Y410 && mt.subtype != MEDIASUBTYPE_Y410) ||
+            (nativeFormat == DXGI_FORMAT_Y416 && mt.subtype != MEDIASUBTYPE_Y416) ||
+            (nativeFormat == DXGI_FORMAT_YUY2 && mt.subtype != MEDIASUBTYPE_YUY2) ||
+            (nativeFormat == DXGI_FORMAT_Y210 && mt.subtype != MEDIASUBTYPE_Y210) ||
+            (nativeFormat == DXGI_FORMAT_Y216 && mt.subtype != MEDIASUBTYPE_Y216))
         {
             DbgLog((LOG_ERROR, 10, L"-> Connection is not the appropriate pixel format for D3D11 Native"));
 

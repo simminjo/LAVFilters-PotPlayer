@@ -27,6 +27,15 @@ What is different from LAV Filters 0.83:
 - **"Zero-copy output"** (option, off by default): frames read back from the GPU are handed to the next filter
   as they are, instead of being copied into its buffers. Not every player can deal with this. Turn it off if
   the video is corrupted, freezes, or the player crashes.
+- **"PotPlayer: D3D11 native, no video processing"** (option, off by default): PotPlayer connects an external
+  decoder to its video transform filter, which takes 8-bit system memory formats only. Behind it the decoder
+  always runs in copy-back mode and 10/12-bit video is reduced to 8 bits. With this option the D3D11 decoder
+  refuses that filter, PotPlayer connects it to its Direct3D 11 renderer instead, and the decoder runs in
+  native mode: the frames stay on the GPU, and 10/12-bit video stays at 10 bits. The video processing of
+  PotPlayer (its video filters and effects) is not applied to the video then. Needs the Direct3D 11 renderer
+  of PotPlayer and the hardware device set to automatic.
+- D3D11 native mode with 12-bit HEVC on GPUs which decode it into P010 surfaces: a connection with P010 is
+  accepted for native mode. LAV Filters 0.83 falls back to copy-back there.
 - Software prefetching in the copy loops on CPUs without AVX2.
 - CUVID and QuickSync are no longer offered in the list of hardware decoders.
 
@@ -39,8 +48,8 @@ frames per second without dropped frames (measured with the EVR renderer).
 With all of this, the CPU usage of PotPlayer playing the test file went from 20.6% to about 14% on the test
 system. All measurements, and what was and was not tested, are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
-Known limitations: only the 64-bit build was built and tested. Only tested on the one NVIDIA GPU. The new
-options only apply to the copy-back modes.
+Known limitations: only tested on the one NVIDIA GPU, and the 32-bit build only in a test program. The options
+for GPU conversion and zero-copy output only apply to the copy-back modes.
 
 한국어
 -----------------------------
@@ -67,6 +76,14 @@ LAV Filters 0.83과 다른 점:
 - **"Zero-copy output"** (옵션, 기본 꺼짐): GPU에서 내려받은 프레임을 다음 필터의 버퍼로 복사하지 않고 그대로
   넘깁니다. 모든 플레이어가 이 방식을 처리할 수 있는 것은 아닙니다. 화면이 깨지거나 멈추거나 플레이어가 종료되면
   끄세요.
+- **"PotPlayer: D3D11 native, no video processing"** (옵션, 기본 꺼짐): 팟플레이어는 외부 디코더를 자신의 영상 변환
+  필터에 연결하는데, 이 필터는 8-bit 시스템 메모리 포맷만 받습니다. 그래서 디코더는 항상 copy-back으로 동작하고
+  10/12-bit 영상은 8-bit로 줄어듭니다. 이 옵션을 켜면 D3D11 디코더가 그 필터와의 연결을 거절하고, 팟플레이어가
+  디코더를 Direct3D 11 렌더러에 직접 연결해서 native 방식으로 동작합니다. 프레임이 GPU에 남아 있고 10/12-bit 영상이
+  10-bit로 유지됩니다. 대신 팟플레이어의 영상 처리(영상 필터와 효과)는 적용되지 않습니다. 팟플레이어의
+  Direct3D 11 렌더러를 쓰고, 하드웨어 장치가 자동(Automatic)일 때만 동작합니다.
+- 12-bit HEVC를 P010 표면으로 디코딩하는 GPU에서의 D3D11 native: P010으로 연결되면 native로 동작합니다.
+  LAV Filters 0.83은 이 경우 copy-back으로 내려갑니다.
 - AVX2가 없는 CPU에서 복사 루프에 소프트웨어 프리페치를 씁니다.
 - 하드웨어 디코더 목록에서 CUVID와 QuickSync를 뺐습니다.
 
@@ -89,7 +106,8 @@ LAV Filters 0.83과 다른 점:
 19.5ms에서 12.6ms로 바뀌었습니다(새 옵션을 쓰지 않은 상태). 전체 측정 기록과 검증한 범위, 검증하지 못한 범위는
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)(영문)에 있습니다.
 
-알려진 한계: 한 종류의 NVIDIA GPU에서만 검증했습니다. 새 옵션은 copy-back 방식에만 적용됩니다.
+알려진 한계: 한 종류의 NVIDIA GPU에서만 검증했습니다. 32-bit 빌드는 테스트 프로그램으로만 확인했습니다. GPU 변환과
+Zero-copy output 옵션은 copy-back 방식에만 적용됩니다.
 
 The original readme follows.
 

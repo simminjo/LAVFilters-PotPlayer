@@ -71,6 +71,7 @@ class CLAVVideoSettingsProp : public CBaseDSPropPage
     BOOL m_HWAccelCUVIDDXVA;
     BOOL m_HWAccelGPUConvert;
     BOOL m_HWAccelZeroCopy;
+    BOOL m_HWAccelD3D11Direct;
 
     DWORD m_HWRes;
     DWORD m_HWDeviceIndex;

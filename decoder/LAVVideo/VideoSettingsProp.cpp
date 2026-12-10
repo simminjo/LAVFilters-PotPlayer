@@ -165,6 +165,9 @@ HRESULT CLAVVideoSettingsProp::OnApplyChanges()
     BOOL bHWAccelZeroCopy = (BOOL)SendDlgItemMessage(m_Dlg, IDC_HWACCEL_ZERO_COPY, BM_GETCHECK, 0, 0);
     m_pVideoSettings->SetHWAccelZeroCopyOutput(bHWAccelZeroCopy);
 
+    BOOL bHWAccelD3D11Direct = (BOOL)SendDlgItemMessage(m_Dlg, IDC_HWACCEL_D3D11_DIRECT, BM_GETCHECK, 0, 0);
+    m_pVideoSettings->SetHWAccelD3D11DirectRenderer(bHWAccelD3D11Direct);
+
     BOOL bHWDeint = (BOOL)SendDlgItemMessage(m_Dlg, IDC_HWDEINT_ENABLE, BM_GETCHECK, 0, 0);
     m_pVideoSettings->SetHWAccelDeintMode(bHWDeint ? HWDeintMode_Hardware : HWDeintMode_Weave);
 
@@ -317,6 +320,15 @@ HRESULT CLAVVideoSettingsProp::OnActivate()
             L"copy-back mode only, for frames which need no conversion on the CPU: 8-bit video, or 10/12-bit "
             L"video with the conversion on the GPU (DXVA2: only the latter).");
 
+    addHint(IDC_HWACCEL_D3D11_DIRECT,
+            L"For PotPlayer with its Direct3D 11 renderer: do not connect to the video transform filter of "
+            L"PotPlayer, so that the D3D11 decoder runs in native mode. The frames stay on the GPU, which lowers "
+            L"the CPU and GPU usage, and 10/12-bit video is not reduced to 8 bits.\n\nThe video processing of "
+            L"PotPlayer (its video filters and effects) is NOT applied to the video then, as it is done by that "
+            L"filter.\n\nThe options for copy-back above, and the hardware deinterlacing of the decoder, are not "
+            L"used in native mode.\n\nOnly with D3D11 and the hardware device set to automatic. No effect in other "
+            L"players.");
+
     addHint(IDC_HWRES_SD, L"Use Hardware Decoding for Standard-definition content (DVD, SDTV)\n\nThis affects all "
                           L"videos with a resolution less than 1024x576 (DVD resolution)");
     addHint(IDC_HWRES_HD, L"Use Hardware Decoding for High-definition content (Blu-ray, HDTV)\n\nAffects all videos "
@@ -391,6 +403,7 @@ HRESULT CLAVVideoSettingsProp::OnActivate()
         SendDlgItemMessage(m_Dlg, IDC_HWACCEL_CUVID_DXVA, BM_SETCHECK, m_HWAccelCUVIDDXVA, 0);
         SendDlgItemMessage(m_Dlg, IDC_HWACCEL_GPU_CONVERT, BM_SETCHECK, m_HWAccelGPUConvert, 0);
         SendDlgItemMessage(m_Dlg, IDC_HWACCEL_ZERO_COPY, BM_SETCHECK, m_HWAccelZeroCopy, 0);
+        SendDlgItemMessage(m_Dlg, IDC_HWACCEL_D3D11_DIRECT, BM_SETCHECK, m_HWAccelD3D11Direct, 0);
 
         SendDlgItemMessage(m_Dlg, IDC_HWDEINT_ENABLE, BM_SETCHECK, (m_HWDeintAlgo == HWDeintMode_Hardware), 0);
 
@@ -457,6 +470,8 @@ HRESULT CLAVVideoSettingsProp::UpdateHWOptions()
     ShowWindow(GetDlgItem(m_Dlg, IDC_HWACCEL_ZERO_COPY),
                (hwAccel == HWAccel_D3D11 || hwAccel == HWAccel_DXVA2CopyBack) ? SW_SHOW : SW_HIDE);
     EnableWindow(GetDlgItem(m_Dlg, IDC_HWACCEL_ZERO_COPY), bEnabled);
+    ShowWindow(GetDlgItem(m_Dlg, IDC_HWACCEL_D3D11_DIRECT), (hwAccel == HWAccel_D3D11) ? SW_SHOW : SW_HIDE);
+    EnableWindow(GetDlgItem(m_Dlg, IDC_HWACCEL_D3D11_DIRECT), bEnabled);
 
     EnableWindow(GetDlgItem(m_Dlg, IDC_HWACCEL_H264), bEnabled);
     EnableWindow(GetDlgItem(m_Dlg, IDC_HWACCEL_VC1), bEnabled);
@@ -579,6 +594,7 @@ HRESULT CLAVVideoSettingsProp::LoadData()
     m_HWAccelCUVIDDXVA = m_pVideoSettings->GetHWAccelDeintHQ();
     m_HWAccelGPUConvert = m_pVideoSettings->GetHWAccelGPUConvert8Bit();
     m_HWAccelZeroCopy = m_pVideoSettings->GetHWAccelZeroCopyOutput();
+    m_HWAccelD3D11Direct = m_pVideoSettings->GetHWAccelD3D11DirectRenderer();
 
     m_HWDeintAlgo = m_pVideoSettings->GetHWAccelDeintMode();
     m_HWDeintOutMode = m_pVideoSettings->GetHWAccelDeintOutput();
@@ -895,6 +911,14 @@ INT_PTR CLAVVideoSettingsProp::OnReceiveMessage(HWND hwnd, UINT uMsg, WPARAM wPa
         {
             bValue = (BOOL)SendDlgItemMessage(m_Dlg, LOWORD(wParam), BM_GETCHECK, 0, 0);
             if (bValue != m_HWAccelZeroCopy)
+            {
+                SetDirty();
+            }
+        }
+        else if (LOWORD(wParam) == IDC_HWACCEL_D3D11_DIRECT && HIWORD(wParam) == BN_CLICKED)
+        {
+            bValue = (BOOL)SendDlgItemMessage(m_Dlg, LOWORD(wParam), BM_GETCHECK, 0, 0);
+            if (bValue != m_HWAccelD3D11Direct)
             {
                 SetDirty();
             }
