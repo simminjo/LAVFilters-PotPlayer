@@ -5,7 +5,7 @@
 ; setup of LAV Filters again goes back to the original.
 
 ; Build number of the fork, on top of the LAV Filters version
-#define FORK_BUILD "1"
+#define FORK_BUILD "2"
 
 ; Define LAV_X64_ONLY (ISCC /DLAV_X64_ONLY) for a setup that only holds the 64-bit filters
 #ifdef LAV_X64_ONLY
